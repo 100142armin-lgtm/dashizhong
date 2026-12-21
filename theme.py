@@ -47,6 +47,12 @@ def apply_app_palette(app: QApplication, mode: str) -> None:
         p.setColor(QPalette.ColorRole.ButtonText, QColor(t["text"]))
         p.setColor(QPalette.ColorRole.Highlight, QColor(t["accent"]))
         p.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+        p.setColor(QPalette.ColorRole.ToolTipBase, QColor("#ffffff"))
+        p.setColor(QPalette.ColorRole.ToolTipText, QColor("#18181b"))
+        tip_qss = (
+            "QToolTip { background-color: #ffffff; color: #18181b; "
+            "border: 1px solid #cbd5e1; border-radius: 6px; padding: 5px 8px; font-size: 12px; }"
+        )
     else:
         p.setColor(QPalette.ColorRole.Window, QColor(t["bg"]))
         p.setColor(QPalette.ColorRole.WindowText, QColor(t["text"]))
@@ -56,7 +62,19 @@ def apply_app_palette(app: QApplication, mode: str) -> None:
         p.setColor(QPalette.ColorRole.ButtonText, QColor(t["text"]))
         p.setColor(QPalette.ColorRole.Highlight, QColor(t["accent"]))
         p.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff"))
+        p.setColor(QPalette.ColorRole.ToolTipBase, QColor("#1e293b"))
+        p.setColor(QPalette.ColorRole.ToolTipText, QColor("#f8fafc"))
+        tip_qss = (
+            "QToolTip { background-color: #1e293b; color: #f8fafc; "
+            "border: 1px solid #475569; border-radius: 6px; padding: 5px 8px; font-size: 12px; }"
+        )
     app.setPalette(p)
+    try:
+        cur_qss = app.styleSheet() or ""
+        if "QToolTip" not in cur_qss:
+            app.setStyleSheet((cur_qss + "\n" + tip_qss).strip())
+    except Exception:
+        pass
 
 
 def main_window_qss(mode: str) -> str:

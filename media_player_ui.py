@@ -19,7 +19,7 @@ from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QPlainTextEdit,
     QLabel, QFileDialog, QSlider, QListWidget, QListWidgetItem, QMenu, QSizePolicy,
     QDialog, QLineEdit, QCheckBox, QComboBox, QScrollArea, QFrame, QMessageBox,
-    QStyledItemDelegate, QStyle
+    QStyledItemDelegate, QStyle, QStackedWidget
 )
 from PyQt6.QtGui import (
     QKeyEvent, QAction, QIcon, QPixmap, QPainter, QPen, QColor,
@@ -28,6 +28,11 @@ from PyQt6.QtGui import (
 import yt_dlp
 from skin import get_app_version, make_version_badge
 from yt_feed_monitor import resolve_channel_id, YouTubeFeedMonitor
+from youtube_webview_player import (
+    YouTubeWebViewWidget,
+    extract_youtube_video_id,
+    is_webview2_available,
+)
 
 MAX_INPUT_URLS = 20
 MAX_URL_LENGTH = 2048
@@ -1588,13 +1593,42 @@ class MediaPlayerWindow(QWidget):
         self.player_layout.setContentsMargins(14, 14, 10, 14)
         self.player_layout.setSpacing(10)
 
-        # Video Frame
-        self.video_frame = QVideoWidget(self.player_widget)
+        # Video Area (Dual-Engine Stack: 0 = Native QMediaPlayer, 1 = Edge WebView2 Official YouTube API)
+        self.video_stack = QStackedWidget(self.player_widget)
+        self.video_stack.setStyleSheet("background: #000000; border-radius: 10px;")
+        self.video_stack.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+
+        self.video_frame = QVideoWidget(self.video_stack)
         self.video_frame.setStyleSheet("background: #000000; border-radius: 10px;")
         self.video_frame.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
         )
-        self.player_layout.addWidget(self.video_frame, stretch=1)
+        self.video_stack.addWidget(self.video_frame)
+
+        self.yt_webview = YouTubeWebViewWidget(self.video_stack)
+        self.yt_webview.state_changed.connect(self._on_webview_state_changed)
+        self.yt_webview.time_updated.connect(self._on_webview_time_updated)
+        self.yt_webview.video_ended.connect(self._on_webview_video_ended)
+        self.yt_webview.error_occurred.connect(self._on_webview_error)
+        self.yt_webview.init_failed.connect(self._on_webview_init_failed)
+        app_inst = QApplication.instance()
+        if app_inst is not None:
+            app_inst.aboutToQuit.connect(self.yt_webview.cleanup)
+        self.video_stack.addWidget(self.yt_webview)
+        self.video_stack.setCurrentWidget(self.video_frame)
+
+        self._webview_available = (
+            is_webview2_available() and os.environ.get("QT_QPA_PLATFORM") != "offscreen"
+        )
+        media_cfg_init = self.state.setdefault("media", {}) if isinstance(self.state, dict) else {}
+        saved_engine = str(media_cfg_init.get("yt_engine") or "api").lower()
+        self._yt_engine_pref = saved_engine if saved_engine in ("api", "native") else "api"
+        self._active_engine = "native"  # "native" | "webview"
+        self._webview_req_id = 0
+
+        self.player_layout.addWidget(self.video_stack, stretch=1)
 
         self.player = QMediaPlayer(self)
         self.audio_output = QAudioOutput(self)
@@ -1696,6 +1730,14 @@ class MediaPlayerWindow(QWidget):
         self.status_label = QLabel("")
         self.status_label.setStyleSheet("color: #38bdf8; font-size: 11px; margin-left: 10px;")
 
+        # Dual-Engine Toggle Pill (Official YouTube IFrame API vs Native yt-dlp Stream)
+        self.engine_btn = QPushButton()
+        self.engine_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.engine_btn.setFixedHeight(30)
+        self.engine_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.engine_btn.clicked.connect(self._toggle_yt_engine)
+        self._update_engine_btn_ui()
+
         # Custom HD quality button
         self.quality_btn = QPushButton()
         self.quality_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -1755,6 +1797,7 @@ class MediaPlayerWindow(QWidget):
         controls.addWidget(self.time_label)
         controls.addWidget(self.status_label)
         controls.addStretch()
+        controls.addWidget(self.engine_btn)
         controls.addWidget(self.quality_btn)
         controls.addWidget(self.toggle_playlist_btn)
         controls.addWidget(self.always_on_top_btn)
@@ -2089,6 +2132,11 @@ class MediaPlayerWindow(QWidget):
 
     def _select_quality(self, height: int):
         self._selected_quality_height = height
+        if self._active_engine == "webview" and hasattr(self, "yt_webview"):
+            self.yt_webview.set_quality_height(height)
+            q_label = f"{height}p" if height > 0 else "自动"
+            self.status_label.setText(f"⚡ 官方API 画质已设为: {q_label}")
+            return
         pool = self._get_active_playback_list()
         if self.current_index < 0 or self.current_index >= len(pool):
             return
@@ -2101,6 +2149,158 @@ class MediaPlayerWindow(QWidget):
             self.stream_worker.cancel()
             self.stream_worker.load_media(req_id, url, self._selected_quality_height, self._media_cache_dir)
             self._pending_seek_pos = current_pos
+
+    # ── Dual-Engine (Official YouTube IFrame API <-> Native yt-dlp Stream) ──
+
+    def _update_engine_btn_ui(self) -> None:
+        if not hasattr(self, "engine_btn"):
+            return
+        if self._yt_engine_pref == "api" and self._webview_available:
+            self.engine_btn.setText("⚡ 官方API")
+            self.engine_btn.setStyleSheet("""
+                QPushButton {
+                    background: rgba(14, 165, 233, 0.22);
+                    color: #38bdf8;
+                    border: 1px solid rgba(56, 189, 248, 0.55);
+                    border-radius: 7px;
+                    padding: 3px 9px;
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+                QPushButton:hover {
+                    background: rgba(14, 165, 233, 0.35);
+                    color: #ffffff;
+                }
+            """)
+            self.engine_btn.setToolTip(
+                "当前：YouTube 官方 API 引擎（秒开 · 免 429/人机验证/Cookies）\n"
+                "点击切换为「本地流模式」（yt-dlp 无广告 / 支持离线缓存与音频设备切换）\n"
+                "注：遇到禁止嵌入的视频将自动回退至本地流模式。"
+            )
+        else:
+            self.engine_btn.setText("🎬 本地流")
+            self.engine_btn.setStyleSheet("""
+                QPushButton {
+                    background: rgba(51, 65, 85, 0.55);
+                    color: #cbd5e1;
+                    border: 1px solid rgba(148, 163, 184, 0.35);
+                    border-radius: 7px;
+                    padding: 3px 9px;
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+                QPushButton:hover {
+                    background: rgba(71, 85, 105, 0.85);
+                    color: #ffffff;
+                }
+            """)
+            tip_extra = "" if self._webview_available else "\n（未检测到 Edge WebView2 运行时，已自动使用本地流模式）"
+            self.engine_btn.setToolTip(
+                "当前：本地流模式（yt-dlp + 原生解码 · 无广告 · 支持离线缓存）\n"
+                "点击切换为「官方API模式」（秒开 · 免 429/人机验证）" + tip_extra
+            )
+
+    def _toggle_yt_engine(self) -> None:
+        if not self._webview_available:
+            self.status_label.setText("当前系统未检测到 Edge WebView2，保持本地流模式")
+            self._update_engine_btn_ui()
+            return
+        new_pref = "native" if self._yt_engine_pref == "api" else "api"
+        self._yt_engine_pref = new_pref
+        if isinstance(self.state, dict):
+            self.state.setdefault("media", {})["yt_engine"] = new_pref
+            if hasattr(self, "save_state") and callable(self.save_state):
+                try:
+                    self.save_state()
+                except Exception:
+                    pass
+        self._update_engine_btn_ui()
+        mode_name = "YouTube 官方 API（秒播）" if new_pref == "api" else "本地流模式（yt-dlp）"
+        self.status_label.setText(f"已切换播放引擎：{mode_name}")
+
+        # Reload current YouTube item on the newly chosen engine, preserving position
+        pool = self._get_active_playback_list() if hasattr(self, "_get_active_playback_list") else getattr(self, "playlist", [])
+        if 0 <= self.current_index < len(pool):
+            _title, url = pool[self.current_index]
+            if extract_youtube_video_id(url):
+                resume_ms = (
+                    self.yt_webview.position_ms
+                    if self._active_engine == "webview"
+                    else (self.player.position() if self.player else 0)
+                )
+                self.play_index(self.current_index, start_ms=max(0, int(resume_ms)))
+
+    def _on_webview_state_changed(self, yt_state: int, cur_s: float, dur_s: float, yt_title: str) -> None:
+        if self._active_engine != "webview" or self._webview_req_id != self._current_request_id:
+            return
+        playing = yt_state == 1
+        self.is_playing_state = playing
+        self.play_btn.setIcon(self._pause_icon if playing else self._play_icon)
+        if yt_state == 1:
+            pool = self._get_active_playback_list()
+            title = yt_title or (pool[self.current_index][0] if 0 <= self.current_index < len(pool) else "")
+            self.status_label.setText(f"⚡ 官方API · {title[:45]}" if title else "⚡ 官方API 播放中")
+        elif yt_state == 2:
+            self.status_label.setText("⚡ 官方API · 已暂停")
+        elif yt_state == 3:
+            self.status_label.setText("⚡ 官方API · 缓冲中...")
+        if dur_s > 0 and not self._slider_dragging:
+            self._update_progress_widgets(int(cur_s * 1000), int(dur_s * 1000))
+
+    def _on_webview_time_updated(self, cur_s: float, dur_s: float, _yt_state: int) -> None:
+        if self._active_engine != "webview" or self._webview_req_id != self._current_request_id:
+            return
+        if self._slider_dragging or dur_s <= 0:
+            return
+        self._update_progress_widgets(int(cur_s * 1000), int(dur_s * 1000))
+
+    def _on_webview_video_ended(self) -> None:
+        if self._active_engine != "webview" or self._webview_req_id != self._current_request_id:
+            return
+        request = self._current_request_id
+        QTimer.singleShot(
+            0,
+            lambda: self.play_next() if request == self._current_request_id else None,
+        )
+
+    def _on_webview_error(self, code: int, message: str) -> None:
+        if self._active_engine != "webview" or self._webview_req_id != self._current_request_id:
+            return
+        req_id = self._current_request_id
+        # Automatic fallback to native yt-dlp when embedding is blocked or WebView network fails
+        if code in (101, 150, 153, 5, 999) and self._online_source_url:
+            self.yt_webview.stop()
+            self._active_engine = "native"
+            self.video_stack.setCurrentWidget(self.video_frame)
+            self.status_label.setText(f"官方嵌入受限 ({message})，自动切回本地流播放...")
+            self.stream_worker.load_media(
+                req_id, self._online_source_url, self._selected_quality_height, self._media_cache_dir
+            )
+            return
+        self._finish_media_failure(req_id, "YouTube API 播放失败", message)
+
+    def _on_webview_init_failed(self, message: str) -> None:
+        self._webview_available = False
+        self._update_engine_btn_ui()
+        if self._active_engine == "webview" and self._online_source_url:
+            req_id = self._current_request_id
+            self._active_engine = "native"
+            self.video_stack.setCurrentWidget(self.video_frame)
+            self.status_label.setText(f"官方引擎不可用 ({message})，已自动切回本地流...")
+            self.stream_worker.load_media(
+                req_id, self._online_source_url, self._selected_quality_height, self._media_cache_dir
+            )
+
+    def _update_progress_widgets(self, cur_ms: int, dur_ms: int) -> None:
+        if dur_ms <= 0:
+            return
+        pos = max(0.0, min(1.0, cur_ms / float(dur_ms)))
+        self.slider.blockSignals(True)
+        self.slider.setValue(int(pos * 1000))
+        self.slider.blockSignals(False)
+        self.time_label.setText(
+            f"{self._format_time(cur_ms)} / {self._format_time(dur_ms)}"
+        )
 
     # ── Pre-fetching Next Video ──
 
@@ -2158,7 +2358,15 @@ class MediaPlayerWindow(QWidget):
             if normal_geometry is not None:
                 self.restoreGeometry(normal_geometry)
 
+        if hasattr(self, "yt_webview") and self._active_engine == "webview":
+            QTimer.singleShot(50, self.yt_webview._sync_bounds)
+
         self.always_on_top_btn.setToolTip("取消置顶" if enabled else "置顶窗口")
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if hasattr(self, "yt_webview") and self._active_engine == "webview":
+            self.yt_webview.notify_parent_moved()
 
     def keyPressEvent(self, event: QKeyEvent):
         if event.key() == Qt.Key.Key_Escape and self.is_fullscreen:
@@ -2170,6 +2378,9 @@ class MediaPlayerWindow(QWidget):
     def set_volume(self, value):
         if hasattr(self, "audio_output"):
             self.audio_output.setVolume(max(0.0, min(1.0, value / 100.0)))
+        if hasattr(self, "yt_webview"):
+            self.yt_webview.set_volume(int(value))
+            self.yt_webview.set_muted(int(value) == 0)
         self.vol_btn.setIcon(self._muted_icon if value == 0 else self._speaker_icon)
 
     def eventFilter(self, obj, event):
@@ -2250,6 +2461,11 @@ class MediaPlayerWindow(QWidget):
             self.play()
 
     def play(self):
+        if self._active_engine == "webview" and hasattr(self, "yt_webview"):
+            self.yt_webview.play()
+            self.is_playing_state = True
+            self.play_btn.setIcon(self._pause_icon)
+            return
         if not self._ensure_vlc():
             return
         self.player.play()
@@ -2257,6 +2473,11 @@ class MediaPlayerWindow(QWidget):
         self.play_btn.setIcon(self._pause_icon)
 
     def pause(self):
+        if self._active_engine == "webview" and hasattr(self, "yt_webview"):
+            self.yt_webview.pause()
+            self.is_playing_state = False
+            self.play_btn.setIcon(self._play_icon)
+            return
         if not self._vlc_ready or self.player is None:
             return
         self.player.pause()
@@ -2267,11 +2488,19 @@ class MediaPlayerWindow(QWidget):
         self._current_request_id += 1
         self.stream_worker.cancel()
         self._media_retry_pending = False
+        if hasattr(self, "yt_webview"):
+            try:
+                self.yt_webview.stop()
+            except Exception:
+                pass
         if self._vlc_ready and self.player:
             try:
                 self.player.stop()
             except Exception:
                 pass
+        self._active_engine = "native"
+        if hasattr(self, "video_stack"):
+            self.video_stack.setCurrentWidget(self.video_frame)
         self.is_playing_state = False
         self.play_btn.setIcon(self._play_icon)
         self.slider.setValue(0)
@@ -2705,7 +2934,7 @@ class MediaPlayerWindow(QWidget):
         if hasattr(self, "_playlist_save_timer"):
             self._persist_playlist()
 
-    def play_index(self, index: int):
+    def play_index(self, index: int, start_ms: int = 0):
         pool = self._get_active_playback_list() if hasattr(self, "_get_active_playback_list") else getattr(self, "playlist", [])
         if index < 0 or index >= len(pool):
             return
@@ -2717,14 +2946,48 @@ class MediaPlayerWindow(QWidget):
         self.stream_worker.cancel()
         self._online_source_url = ""
         self._media_retry_pending = False
-        self._pending_seek_pos = 0
+        self._pending_seek_pos = max(0, int(start_ms))
 
         title, url = pool[index]
+        yt_id = extract_youtube_video_id(url) if url.startswith("http") else None
+        if yt_id and self._yt_engine_pref == "api" and self._webview_available:
+            self._online_source_url = url
+            # Stop native player cleanly before switching to WebView2 official YouTube API
+            if self._vlc_ready and self.player:
+                try:
+                    self._is_changing_media = True
+                    self.player.stop()
+                except Exception:
+                    pass
+                finally:
+                    self._is_changing_media = False
+            self._active_engine = "webview"
+            self._webview_req_id = req_id
+            self.video_stack.setCurrentWidget(self.yt_webview)
+            self.yt_webview.set_volume(self.vol_slider.value())
+            self.yt_webview.set_muted(self.vol_slider.value() == 0)
+            self.status_label.setText("⚡ 官方API 秒播加载中...")
+            self.is_playing_state = True
+            self.play_btn.setIcon(self._pause_icon)
+            self.setWindowTitle(f"Clock/Alarm v{get_app_version()} - {title}")
+            self._scroll_to_current_playlist_item()
+            self.yt_webview.load_video(yt_id, start_seconds=max(0.0, start_ms / 1000.0))
+            return
+
+        # Native engine (local files, non-YouTube URLs, or user-selected native yt-dlp mode)
+        if hasattr(self, "yt_webview") and self._active_engine == "webview":
+            try:
+                self.yt_webview.stop()
+            except Exception:
+                pass
+        self._active_engine = "native"
+        if hasattr(self, "video_stack"):
+            self.video_stack.setCurrentWidget(self.video_frame)
         if url.startswith("http"):
             self._online_source_url = url
             self.stream_worker.load_media(req_id, url, self._selected_quality_height, self._media_cache_dir)
         else:
-            self._play_stream(req_id, title, url)
+            self._play_stream(req_id, title, url, seek_pos_ms=max(0, int(start_ms)))
 
     def _on_media_status(self, req_id: int, message: str):
         if req_id == self._current_request_id:
@@ -2815,6 +3078,8 @@ class MediaPlayerWindow(QWidget):
         return f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
 
     def update_ui(self):
+        if self._active_engine == "webview":
+            return
         if self._is_changing_media or not self._vlc_ready or self.player is None:
             return
         if self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState:
@@ -2825,13 +3090,7 @@ class MediaPlayerWindow(QWidget):
             length = self.player.duration()
             if length > 0:
                 cur_time = self.player.position()
-                pos = cur_time / length
-                self.slider.blockSignals(True)
-                self.slider.setValue(int(pos * 1000))
-                self.slider.blockSignals(False)
-                self.time_label.setText(
-                    f"{self._format_time(cur_time)} / {self._format_time(length)}"
-                )
+                self._update_progress_widgets(cur_time, length)
         except Exception:
             pass
 
@@ -2843,6 +3102,12 @@ class MediaPlayerWindow(QWidget):
         self.set_position(self.slider.value())
 
     def set_position(self, value):
+        if self._active_engine == "webview" and hasattr(self, "yt_webview"):
+            dur_ms = self.yt_webview.duration_ms
+            if dur_ms > 0:
+                target_sec = (dur_ms * (value / 1000.0)) / 1000.0
+                self.yt_webview.seek_seconds(target_sec)
+            return
         if self._vlc_ready and self.player and not self._is_changing_media:
             try:
                 duration = self.player.duration()
@@ -2854,6 +3119,11 @@ class MediaPlayerWindow(QWidget):
     def closeEvent(self, event):
         self._current_request_id += 1
         self.stream_worker.cancel()
+        if hasattr(self, "yt_webview"):
+            try:
+                self.yt_webview.stop()
+            except Exception:
+                pass
         if self._vlc_ready and self.player:
             try:
                 self.player.stop()

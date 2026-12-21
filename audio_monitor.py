@@ -69,16 +69,46 @@ class AudioPreview:
                     continue
                 stream = None
                 try:
-                    channels = 1 if source == 'mic' else min(2, max(1, int(
-                        sd.query_devices(device).get('max_input_channels') or 2)))
                     def callback(data, frames, timing, status, key=source):
                         if not self._stop.is_set():
                             self.levels.feed(key, data, status)
-                    # Match AudioRecorder's actual input configuration.
-                    stream = sd.InputStream(device=device, channels=channels,
-                                            samplerate=44100, callback=callback)
+
+                    if isinstance(device, str) and device.startswith('wasapi:'):
+                        import wasapi_loopback
+
+                        stream = wasapi_loopback.WasapiLoopbackStream(
+                            device, callback, emit_silence=True
+                        )
+                        stream.start()
+                        streams.append(stream)
+                        self.opened.add(source)
+                        continue
+
+                    dev_info = sd.query_devices(device) or {}
+                    channels = 1 if source == 'mic' else min(2, max(1, int(
+                        dev_info.get('max_input_channels') or 2)))
+                    rates = []
+                    dev_sr = int(round(float(dev_info.get('default_samplerate') or 0)))
+                    if dev_sr >= 8000:
+                        rates.append(dev_sr)
+                    for r in (44100, 48000, 16000):
+                        if r not in rates:
+                            rates.append(r)
+
+                    last_exc = None
+                    for sr in rates:
+                        try:
+                            stream = sd.InputStream(device=device, channels=channels,
+                                                    samplerate=sr, callback=callback)
+                            stream.start()
+                            last_exc = None
+                            break
+                        except Exception as exc:
+                            last_exc = exc
+                            stream = None
+                    if last_exc is not None or stream is None:
+                        raise last_exc if last_exc is not None else RuntimeError('无法打开音频预览')
                     streams.append(stream)
-                    stream.start()
                     self.opened.add(source)
                 except Exception as exc:
                     self.errors[source] = str(exc)

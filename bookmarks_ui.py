@@ -72,6 +72,15 @@ QWidget#BlinkPanelRoot {
     border: 1px solid rgba(99, 102, 241, 0.42);
     border-radius: 16px;
 }
+QToolTip {
+    background-color: #1e293b;
+    color: #f8fafc;
+    border: 1px solid rgba(129, 140, 248, 0.6);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+}
 QLabel {
     color: #e2e8f0;
     font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
@@ -191,6 +200,15 @@ QWidget#BlinkPanelRoot {{
     background-color: rgba(13, 18, 30, 246);
     border: 1px solid rgba(99, 102, 241, 0.42);
     border-radius: {rad_root}px;
+}}
+QToolTip {{
+    background-color: #1e293b;
+    color: #f8fafc;
+    border: 1px solid rgba(129, 140, 248, 0.6);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
 }}
 QLabel {{
     color: #e2e8f0;
@@ -1994,9 +2012,6 @@ class BookmarkCardWidget(QFrame):
         self._is_placeholder = False
 
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip(
-            "左键点击打开书签 · 按住左键上下拖动可自由调整书签顺序 · 拖到上方【分组标签】可快速归类 · 右键更多操作"
-        )
         self.setObjectName("BmCard")
         self.setStyleSheet(self._normal_card_stylesheet())
 
@@ -2048,6 +2063,9 @@ class BookmarkCardWidget(QFrame):
         self.url_lbl = QLabel(f"🌐 {self.domain}  ·  {display_url}")
         self.url_lbl.setObjectName("BmCardUrl")
         self._lay.addWidget(self.url_lbl)
+
+        tip_url = self.url_str if len(self.url_str) <= 92 else (self.url_str[:89] + "...")
+        self.setToolTip(f"{tip_url}\n左键打开 · 拖动排序/归类 · 右键更多")
 
         note_str = str(item.get("note") or "").strip()
         self.note_lbl: QLabel | None = None
@@ -2522,6 +2540,9 @@ class BookmarksFloatingPanel(QWidget):
         self._drag_tilt: float = 0.0
         self._last_cat_swap_time: float = 0.0
         self._last_bm_swap_time: float = 0.0
+        self._browser_poll_timer = QTimer(self)
+        self._browser_poll_timer.setInterval(1200)
+        self._browser_poll_timer.timeout.connect(self._poll_active_browser)
 
         init_w, init_h = self._BASE_W, self._BASE_H
         if self._config_getter is not None:
@@ -3043,14 +3064,21 @@ class BookmarksFloatingPanel(QWidget):
 
     # ── State & Refresh Logic ───────────────────────────────────────────────
     def capture_foreground_browser_snapshot(self) -> None:
-        """Capture the currently active top-level browser window before panel takes focus."""
+        """Capture the currently active top-level browser window in live Windows Z-order."""
         try:
             wins = detect_active_browser_windows()
             if wins:
                 self._cached_last_browser = wins[0]
+            else:
+                self._cached_last_browser = None
         except Exception:
             pass
         self._update_browser_target_badge()
+
+    def _poll_active_browser(self) -> None:
+        if not self.isVisible() or self._target_mode != "auto":
+            return
+        self.capture_foreground_browser_snapshot()
 
     def _update_browser_target_badge(self) -> None:
         if not hasattr(self, "browser_target_btn"):
@@ -4247,6 +4275,8 @@ class BookmarksFloatingPanel(QWidget):
         if not url:
             return
         try:
+            if self._target_mode == "auto":
+                self.capture_foreground_browser_snapshot()
             _ok, status_msg = open_url_in_browser(
                 url,
                 target_mode=self._target_mode,
@@ -4540,6 +4570,8 @@ class BookmarksFloatingPanel(QWidget):
         self.raise_()
         self._place_resize_handles()
         self.activateWindow()
+        if not self._browser_poll_timer.isActive():
+            self._browser_poll_timer.start()
         if self.stack.currentIndex() == 1 and hasattr(self, "unlock_pwd_edit"):
             self.unlock_pwd_edit.setFocus()
         elif self.stack.currentIndex() == 2 and hasattr(self, "search_edit"):
@@ -4549,6 +4581,7 @@ class BookmarksFloatingPanel(QWidget):
     def hide_panel(self) -> None:
         if not self.isVisible():
             return
+        self._browser_poll_timer.stop()
         self._clear_drag_avatar()
         self.hide()
         # Check config if auto-lock on close is enabled
@@ -4569,7 +4602,10 @@ class BookmarksFloatingPanel(QWidget):
             self.show_near_orb(orb_widget=orb_widget, anchor_window=anchor_window)
 
     def event(self, event: QEvent) -> bool:
-        if event.type() == QEvent.Type.WindowDeactivate:
+        if event.type() == QEvent.Type.WindowActivate:
+            if self.isVisible() and self._target_mode == "auto":
+                self.capture_foreground_browser_snapshot()
+        elif event.type() == QEvent.Type.WindowDeactivate:
             if (
                 self.isVisible()
                 and not self._pinned_panel

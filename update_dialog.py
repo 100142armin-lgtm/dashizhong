@@ -1,6 +1,8 @@
 """Modern Dark Glassmorphism update notification dialog for Clock/Alarm."""
 from __future__ import annotations
 
+import subprocess
+import sys
 from typing import Callable
 from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QDesktopServices, QFont
@@ -9,6 +11,8 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QTextBrowser,
@@ -17,7 +21,12 @@ from PyQt6.QtWidgets import (
 )
 
 from skin import get_app_version, make_version_badge
-from update_checker import UpdateInfo
+from update_checker import (
+    DEFAULT_REPO,
+    UpdateDownloadWorker,
+    UpdateInfo,
+    is_trusted_release_download_url,
+)
 
 
 class UpdateDialog(QDialog):
@@ -25,11 +34,14 @@ class UpdateDialog(QDialog):
         self,
         info: UpdateInfo,
         on_ignore: Callable[[str], None] | None = None,
+        on_before_install: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.info = info
         self.on_ignore = on_ignore
+        self.on_before_install = on_before_install
+        self._dl_worker: UpdateDownloadWorker | None = None
 
         self.setWindowTitle(f"Clock/Alarm — 发现新版本 v{info.latest_version}")
         self.resize(580, 520)
@@ -203,6 +215,31 @@ class UpdateDialog(QDialog):
             dl_row.addStretch(1)
             layout.addLayout(dl_row)
 
+        # ── In-App One-Click Update Progress Bar (Hidden until started) ──
+        self.dl_status_lbl = QLabel("")
+        self.dl_status_lbl.setStyleSheet("color: #38bdf8; font-size: 12px; font-weight: 600;")
+        self.dl_status_lbl.hide()
+        layout.addWidget(self.dl_status_lbl)
+
+        self.dl_progress = QProgressBar()
+        self.dl_progress.setRange(0, 100)
+        self.dl_progress.setValue(0)
+        self.dl_progress.setFixedHeight(10)
+        self.dl_progress.setTextVisible(False)
+        self.dl_progress.setStyleSheet("""
+            QProgressBar {
+                background: #0f172a;
+                border: 1px solid #1e293b;
+                border-radius: 5px;
+            }
+            QProgressBar::chunk {
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0284c7, stop:1 #10b981);
+                border-radius: 4px;
+            }
+        """)
+        self.dl_progress.hide()
+        layout.addWidget(self.dl_progress)
+
         # ── Bottom Action Buttons ──
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(10)
@@ -218,16 +255,91 @@ class UpdateDialog(QDialog):
 
         self.btn_later = QPushButton("稍后提醒")
         self.btn_later.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_later.clicked.connect(self.reject)
+        self.btn_later.clicked.connect(self._on_cancel_or_later)
         btn_layout.addWidget(self.btn_later)
 
-        self.btn_open_web = QPushButton("🚀 前往下载新版本")
-        self.btn_open_web.setObjectName("primary")
-        self.btn_open_web.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_open_web.clicked.connect(self._open_download_url)
+        can_one_click = (
+            sys.platform == "win32"
+            and "installer" in (info.download_urls or {})
+            and is_trusted_release_download_url(info.download_urls.get("installer", ""))
+        )
+        if can_one_click:
+            self.btn_open_web = QPushButton("⚡ 一键下载并更新")
+            self.btn_open_web.setObjectName("primary")
+            self.btn_open_web.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_open_web.setToolTip("自动从 GitHub 下载官方安装包，校验 SHA-256 后启动升级")
+            self.btn_open_web.clicked.connect(self._start_one_click_update)
+        else:
+            self.btn_open_web = QPushButton("🚀 前往下载新版本")
+            self.btn_open_web.setObjectName("primary")
+            self.btn_open_web.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_open_web.clicked.connect(self._open_download_url)
         btn_layout.addWidget(self.btn_open_web)
 
         layout.addLayout(btn_layout)
+
+    def _start_one_click_update(self) -> None:
+        if self._dl_worker is not None and self._dl_worker.isRunning():
+            return
+        inst_url = self.info.download_urls.get("installer", "")
+        sha_url = self.info.download_urls.get("installer_sha256", "")
+        self.btn_open_web.setEnabled(False)
+        self.btn_open_web.setText("⏳ 正在更新...")
+        self.btn_skip.setEnabled(False)
+        self.btn_later.setText("取消下载")
+        self.dl_status_lbl.setText("正在准备下载...")
+        self.dl_status_lbl.show()
+        self.dl_progress.setValue(0)
+        self.dl_progress.show()
+
+        self._dl_worker = UpdateDownloadWorker(
+            installer_url=inst_url,
+            sha256_url=sha_url,
+            version=self.info.latest_version,
+            current_version=self.info.current_version,
+            parent=self,
+        )
+        self._dl_worker.progress_changed.connect(self._on_download_progress)
+        self._dl_worker.download_finished.connect(self._on_download_finished)
+        self._dl_worker.download_failed.connect(self._on_download_failed)
+        self._dl_worker.start()
+
+    def _on_download_progress(self, pct: int, msg: str) -> None:
+        self.dl_progress.setValue(max(0, min(100, int(pct))))
+        self.dl_status_lbl.setText(msg)
+
+    def _on_download_finished(self, installer_path: str) -> None:
+        self.dl_progress.setValue(100)
+        self.dl_status_lbl.setText("✅ 校验通过，正在启动安装向导...")
+        try:
+            subprocess.Popen(
+                [installer_path, "/CLOSEAPPLICATIONS"],
+                close_fds=True,
+            )
+            self.accept()
+            if callable(self.on_before_install):
+                self.on_before_install()
+        except Exception as exc:
+            self._on_download_failed(f"无法启动安装程序: {exc}")
+
+    def _on_download_failed(self, err: str) -> None:
+        self.btn_open_web.setEnabled(True)
+        self.btn_open_web.setText("⚡ 重试一键更新")
+        self.btn_skip.setEnabled(True)
+        self.btn_later.setText("稍后提醒")
+        self.dl_status_lbl.setText(f"⚠️ {err}")
+        if err != "已取消下载":
+            QMessageBox.warning(
+                self,
+                "一键更新失败",
+                f"{err}\n\n您也可以点击上方的直链按钮通过浏览器手动下载。",
+            )
+
+    def _on_cancel_or_later(self) -> None:
+        if self._dl_worker is not None and self._dl_worker.isRunning():
+            self._dl_worker.cancel()
+            return
+        self.reject()
 
     def _open_download_url(self) -> None:
         url = self.info.html_url or f"https://github.com/{DEFAULT_REPO}/releases"
@@ -238,3 +350,9 @@ class UpdateDialog(QDialog):
         if callable(self.on_ignore):
             self.on_ignore(self.info.latest_version)
         self.reject()
+
+    def closeEvent(self, event) -> None:
+        if self._dl_worker is not None and self._dl_worker.isRunning():
+            self._dl_worker.cancel()
+            self._dl_worker.wait(1500)
+        super().closeEvent(event)

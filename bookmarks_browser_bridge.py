@@ -35,11 +35,23 @@ KNOWN_BROWSERS: dict[str, dict[str, str]] = {
         "short": "Edge",
         "user_data_rel": r"Microsoft\Edge\User Data",
     },
+    "msedge_beta.exe": {
+        "id": "edge_beta",
+        "name": "Microsoft Edge Beta",
+        "short": "Edge Beta",
+        "user_data_rel": r"Microsoft\Edge Beta\User Data",
+    },
     "chrome.exe": {
         "id": "chrome",
         "name": "Google Chrome",
         "short": "Chrome",
         "user_data_rel": r"Google\Chrome\User Data",
+    },
+    "chrome_beta.exe": {
+        "id": "chrome_beta",
+        "name": "Google Chrome Beta",
+        "short": "Chrome Beta",
+        "user_data_rel": r"Google\Chrome Beta\User Data",
     },
     "brave.exe": {
         "id": "brave",
@@ -53,13 +65,122 @@ KNOWN_BROWSERS: dict[str, dict[str, str]] = {
         "short": "Vivaldi",
         "user_data_rel": r"Vivaldi\User Data",
     },
+    "opera.exe": {
+        "id": "opera",
+        "name": "Opera",
+        "short": "Opera",
+        "user_data_rel": "",
+    },
+    "arc.exe": {
+        "id": "arc",
+        "name": "Arc Browser",
+        "short": "Arc",
+        "user_data_rel": "",
+    },
+    "chromium.exe": {
+        "id": "chromium",
+        "name": "Chromium",
+        "short": "Chromium",
+        "user_data_rel": r"Chromium\User Data",
+    },
+    "360chrome.exe": {
+        "id": "360chrome",
+        "name": "360极速浏览器",
+        "short": "360极速",
+        "user_data_rel": "",
+    },
+    "360chromex.exe": {
+        "id": "360chromex",
+        "name": "360极速浏览器X",
+        "short": "360极速X",
+        "user_data_rel": "",
+    },
+    "qqbrowser.exe": {
+        "id": "qqbrowser",
+        "name": "QQ浏览器",
+        "short": "QQ浏览器",
+        "user_data_rel": "",
+    },
+    "centbrowser.exe": {
+        "id": "cent",
+        "name": "Cent Browser",
+        "short": "Cent",
+        "user_data_rel": r"CentBrowser\User Data",
+    },
+    "browser.exe": {
+        "id": "yandex",
+        "name": "Yandex Browser",
+        "short": "Yandex",
+        "user_data_rel": r"Yandex\YandexBrowser\User Data",
+    },
     "firefox.exe": {
         "id": "firefox",
         "name": "Mozilla Firefox",
         "short": "Firefox",
         "user_data_rel": "",
     },
+    "waterfox.exe": {
+        "id": "waterfox",
+        "name": "Waterfox",
+        "short": "Waterfox",
+        "user_data_rel": "",
+    },
+    "zen.exe": {
+        "id": "zen",
+        "name": "Zen Browser",
+        "short": "Zen",
+        "user_data_rel": "",
+    },
+    "floorp.exe": {
+        "id": "floorp",
+        "name": "Floorp",
+        "short": "Floorp",
+        "user_data_rel": "",
+    },
+    "librewolf.exe": {
+        "id": "librewolf",
+        "name": "LibreWolf",
+        "short": "LibreWolf",
+        "user_data_rel": "",
+    },
 }
+
+_GENERIC_BROWSER_TITLE_SUFFIXES: tuple[tuple[str, str, str], ...] = (
+    (" - google chrome", "chrome_custom", "Chrome"),
+    (" - microsoft edge", "edge_custom", "Edge"),
+    (" - brave", "brave_custom", "Brave"),
+    (" - opera", "opera_custom", "Opera"),
+    (" - vivaldi", "vivaldi_custom", "Vivaldi"),
+    (" - chromium", "chromium_custom", "Chromium"),
+    (" - mozilla firefox", "firefox_custom", "Firefox"),
+    (" - arc", "arc_custom", "Arc"),
+)
+
+
+def _match_browser_info(exe_name: str, window_title: str) -> dict[str, str] | None:
+    """Resolve browser metadata from executable name or known browser title suffix."""
+    info = KNOWN_BROWSERS.get(exe_name)
+    if info is not None:
+        return info
+    clean_l = window_title.replace("\u200b", "").strip().lower()
+    for suffix, bid, short in _GENERIC_BROWSER_TITLE_SUFFIXES:
+        if clean_l.endswith(suffix):
+            return {
+                "id": bid,
+                "name": short,
+                "short": short,
+                "user_data_rel": "",
+            }
+    return None
+
+
+def is_window_alive(hwnd: int) -> bool:
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        return bool(ctypes.windll.user32.IsWindow(int(hwnd)))
+    except Exception:
+        return False
 
 
 def _get_process_image_path(pid: int) -> str:
@@ -197,7 +318,7 @@ def detect_active_browser_windows() -> list[dict[str, Any]]:
             if not exe_path:
                 return True
             exe_name = os.path.basename(exe_path).lower()
-            browser_info = KNOWN_BROWSERS.get(exe_name)
+            browser_info = _match_browser_info(exe_name, title)
             if not browser_info:
                 return True
 
@@ -333,10 +454,14 @@ def open_url_in_browser(
                 pass
 
     if target_mode == "auto":
-        target_win = cached_last_active
-        if not target_win:
-            wins = detect_active_browser_windows()
-            target_win = wins[0] if wins else None
+        # Always inspect live Z-order first so switching browsers while the panel is
+        # open/pinned immediately tracks the most recently used browser window.
+        wins = detect_active_browser_windows()
+        target_win = wins[0] if wins else None
+        if not target_win and cached_last_active:
+            cached_hwnd = int(cached_last_active.get("hwnd") or 0)
+            if not cached_hwnd or is_window_alive(cached_hwnd):
+                target_win = cached_last_active
 
         if target_win and target_win.get("exe_path") and _safe_is_file(Path(target_win["exe_path"])):
             exe_path = target_win["exe_path"]
@@ -344,7 +469,10 @@ def open_url_in_browser(
             hwnd = target_win.get("hwnd")
             if sys.platform == "win32" and hwnd:
                 try:
-                    ctypes.windll.user32.SetForegroundWindow(int(hwnd))
+                    u32 = ctypes.windll.user32
+                    if u32.IsIconic(int(hwnd)):
+                        u32.ShowWindow(int(hwnd), 9)  # SW_RESTORE
+                    u32.SetForegroundWindow(int(hwnd))
                 except Exception:
                     pass
             args = [exe_path]

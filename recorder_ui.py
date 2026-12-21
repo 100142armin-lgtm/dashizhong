@@ -686,7 +686,7 @@ class FloatingRecorderBoard(QWidget):
         self._style_cb(self.cmb_target)
         form.addWidget(self.cmb_target, 1, 1, 1, 2)
         self.btn_refresh_targets = btn_ref_t = QPushButton("刷新", objectName="soft")
-        btn_ref_t.clicked.connect(self._refresh_targets)
+        btn_ref_t.clicked.connect(self._refresh_targets_and_audio)
         form.addWidget(btn_ref_t, 1, 3)
 
         form.addWidget(QLabel("麦克风"), 2, 0)
@@ -972,25 +972,46 @@ class FloatingRecorderBoard(QWidget):
                 }
             """)
 
+    def _refresh_targets_and_audio(self) -> None:
+        self._refresh_targets()
+        if not (self.recorder and self.recorder.is_recording) and not self._busy_stop:
+            self._refresh_audio()
+
     def _refresh_audio(self) -> None:
-        self.cmb_mic.clear()
-        self.cmb_sys.clear()
-        self.cmb_mic.addItem("不录制", None)
-        self.cmb_sys.addItem("不录制", None)
+        prev_mic = self.cmb_mic.currentData() if self.cmb_mic.count() > 0 else "__INIT__"
+        prev_sys = self.cmb_sys.currentData() if self.cmb_sys.count() > 0 else "__INIT__"
+        self.cmb_mic.blockSignals(True)
+        self.cmb_sys.blockSignals(True)
         try:
-            mics, systems = screen_recorder.get_audio_devices()
-            for m in mics:
-                self.cmb_mic.addItem(m["name"], m["index"])
-            for s in systems:
-                self.cmb_sys.addItem(s["name"], s["index"])
-            if self.cmb_mic.count() > 1:
+            self.cmb_mic.clear()
+            self.cmb_sys.clear()
+            self.cmb_mic.addItem("不录制", None)
+            self.cmb_sys.addItem("不录制", None)
+            try:
+                mics, systems = screen_recorder.get_audio_devices()
+                for m in mics:
+                    self.cmb_mic.addItem(m["name"], m["index"])
+                for s in systems:
+                    self.cmb_sys.addItem(s["name"], s["index"])
+            except Exception:
+                pass
+            if prev_mic != "__INIT__":
+                idx = self.cmb_mic.findData(prev_mic)
+                self.cmb_mic.setCurrentIndex(idx if idx >= 0 else (1 if self.cmb_mic.count() > 1 else 0))
+            elif self.cmb_mic.count() > 1:
                 self.cmb_mic.setCurrentIndex(1)
-            if self.cmb_sys.count() > 1:
+            if prev_sys != "__INIT__":
+                idx = self.cmb_sys.findData(prev_sys)
+                self.cmb_sys.setCurrentIndex(idx if idx >= 0 else (1 if self.cmb_sys.count() > 1 else 0))
+            elif self.cmb_sys.count() > 1:
                 self.cmb_sys.setCurrentIndex(1)
-        except Exception:
-            pass
+        finally:
+            self.cmb_mic.blockSignals(False)
+            self.cmb_sys.blockSignals(False)
         self._style_cb(self.cmb_mic)
         self._style_cb(self.cmb_sys)
+        if hasattr(self, "audio_panel"):
+            self.audio_panel.selection_changed()
 
     def _current_target(self) -> dict | None:
         data = self.cmb_target.currentData()
@@ -1190,7 +1211,8 @@ class FloatingRecorderBoard(QWidget):
             return self.overlay.overlay_rgba
 
         def preview_cb(frame):
-            self._bridge.frame.emit(frame)
+            if self.isVisible() and not self.isMinimized():
+                self._bridge.frame.emit(frame)
 
         self.recorder = screen_recorder.ScreenRecorder(
             target=target,

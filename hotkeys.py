@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import sys
+import time
 from ctypes import wintypes
 from typing import Callable
 
 from PyQt6.QtCore import QAbstractNativeEventFilter, QTimer
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtWidgets import QApplication, QWidget
 
 WM_HOTKEY = 0x0312
 
@@ -26,6 +27,7 @@ HOTKEY_MAP = {
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
+MOD_NOREPEAT = 0x4000
 
 
 def _user32():
@@ -70,17 +72,23 @@ class _Filter(QAbstractNativeEventFilter):
     def __init__(self, handlers: dict[int, Callable[[], None]]) -> None:
         super().__init__()
         self.handlers = handlers
+        self._last_fired: dict[int, float] = {}
 
     def nativeEventFilter(self, event_type, message):
-        if event_type != b"windows_generic_MSG":
+        if event_type not in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
             return False, 0
         try:
             msg = wintypes.MSG.from_address(int(message))
         except Exception:
             return False, 0
         if msg.message == WM_HOTKEY:
-            callback = self.handlers.get(int(msg.wParam))
+            hk_id = int(msg.wParam)
+            callback = self.handlers.get(hk_id)
             if callback:
+                now = time.monotonic()
+                if now - self._last_fired.get(hk_id, 0.0) < 0.18:
+                    return True, 0
+                self._last_fired[hk_id] = now
                 QTimer.singleShot(0, callback)
                 return True, 0
         return False, 0
@@ -96,6 +104,23 @@ class ClockAlarmHotkeys:
         self.state = state
         self._ids: list[int] = []
         self._handlers: dict[int, Callable[[], None]] = {}
+        self.failed_keys: list[str] = []
+        self._receiver: QWidget | None = None
+        self._hwnd: int | None = None
+
+        # Dedicated hidden HWND so Windows routes WM_HOTKEY reliably even during
+        # modal loops, tray menus, or window drags (where HWND=None messages get dropped).
+        app = QApplication.instance()
+        if app is not None and sys.platform == "win32":
+            try:
+                self._receiver = QWidget()
+                self._receiver.setObjectName("ClockAlarmHotkeyReceiver")
+                wid = int(self._receiver.winId())
+                if wid > 0:
+                    self._hwnd = wid
+            except Exception:
+                self._receiver = None
+                self._hwnd = None
 
         # Connect internal hotkey IDs to callbacks
         for key, hotkey_id in HOTKEY_MAP.items():
@@ -104,7 +129,6 @@ class ClockAlarmHotkeys:
                 self._handlers[hotkey_id] = cb
 
         self._filter = _Filter(self._handlers)
-        app = QApplication.instance()
         if app:
             app.installNativeEventFilter(self._filter)
         self.rebuild()
@@ -115,7 +139,7 @@ class ClockAlarmHotkeys:
             return
         for hotkey_id in list(self._ids):
             try:
-                user32.UnregisterHotKey(None, hotkey_id)
+                user32.UnregisterHotKey(self._hwnd, hotkey_id)
             except Exception:
                 pass
         self._ids.clear()
@@ -132,6 +156,11 @@ class ClockAlarmHotkeys:
                 ctypes.c_uint,
             ]
             user32.RegisterHotKey.restype = wintypes.BOOL
+            user32.UnregisterHotKey.argtypes = [
+                wintypes.HWND,
+                ctypes.c_int,
+            ]
+            user32.UnregisterHotKey.restype = wintypes.BOOL
         except Exception:
             pass
 
@@ -141,6 +170,7 @@ class ClockAlarmHotkeys:
             return
         self._unregister()
         self._configure_api(user32)
+        self.failed_keys.clear()
 
         cfg = self.state.setdefault("hotkeys_config", {})
         if not cfg.setdefault("enabled", True):
@@ -167,15 +197,41 @@ class ClockAlarmHotkeys:
             fallback = defaults[key][1]
 
             modifiers, virtual_key = parse_hotkey_combo(combo) or fallback
-            if user32.RegisterHotKey(None, hotkey_id, int(modifiers), int(virtual_key)):
+            ok = False
+            try:
+                ok = bool(
+                    user32.RegisterHotKey(
+                        self._hwnd,
+                        hotkey_id,
+                        int(modifiers | MOD_NOREPEAT),
+                        int(virtual_key),
+                    )
+                )
+            except Exception:
+                ok = False
+            if not ok:
+                try:
+                    ok = bool(
+                        user32.RegisterHotKey(
+                            self._hwnd,
+                            hotkey_id,
+                            int(modifiers),
+                            int(virtual_key),
+                        )
+                    )
+                except Exception:
+                    ok = False
+            if ok:
                 self._ids.append(hotkey_id)
+            else:
+                self.failed_keys.append(f"{key}({combo})")
 
     def pause_screenshot_hotkeys(self) -> None:
         user32 = _user32()
         if not user32:
             return
         try:
-            user32.UnregisterHotKey(None, HOTKEY_MAP["screenshot"])
+            user32.UnregisterHotKey(self._hwnd, HOTKEY_MAP["screenshot"])
         except Exception:
             pass
         if HOTKEY_MAP["screenshot"] in self._ids:
@@ -187,8 +243,18 @@ class ClockAlarmHotkeys:
     def rebind(self) -> str:
         self.rebuild()
         screenshot_ok = HOTKEY_MAP["screenshot"] in self._ids
-        status = "成功" if screenshot_ok else "部分失败"
-        return f"快捷键应用：{status}"
+        if screenshot_ok and not self.failed_keys:
+            return "快捷键应用：成功"
+        if not screenshot_ok:
+            return "快捷键应用：截图快捷键被其他软件占用，请在设置中更换组合键"
+        return f"快捷键应用：部分冲突 ({', '.join(self.failed_keys)})"
 
     def close(self) -> None:
         self._unregister()
+        if self._receiver is not None:
+            try:
+                self._receiver.deleteLater()
+            except Exception:
+                pass
+            self._receiver = None
+            self._hwnd = None

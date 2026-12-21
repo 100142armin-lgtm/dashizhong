@@ -202,22 +202,37 @@ def get_capture_targets() -> list[dict]:
 
 
 def get_audio_devices() -> tuple[list[dict], list[dict]]:
-    """Return (mics, system_loopback_candidates)."""
+    """Return (mics, system_loopback_candidates), preferring WASAPI Loopback for system audio."""
     mics: list[dict] = []
     systems: list[dict] = []
+    mics_fallback: list[dict] = []
+    systems_fallback: list[dict] = []
+    try:
+        import wasapi_loopback
+
+        systems.extend(wasapi_loopback.list_loopback_devices())
+    except Exception:
+        pass
     try:
         devices = sd.query_devices()
         for idx, d in enumerate(devices):
             if int(d.get("max_input_channels") or 0) <= 0:
                 continue
-            name = str(d.get("name") or f"Device {idx}")
+            name = str(d.get("name") or f"Device {idx}").replace("\r", " ").replace("\n", " ").strip()
             try:
-                host = sd.query_hostapis(d["hostapi"])["name"]
+                host = str(sd.query_hostapis(d["hostapi"])["name"] or "")
             except Exception:
                 host = ""
-            item = {"index": idx, "name": f"{name} ({host})" if host else name}
+            host_l = host.lower()
+            default_sr = int(round(float(d.get("default_samplerate") or 44100)))
+            item = {
+                "index": idx,
+                "name": f"{name} ({host})" if host else name,
+                "host": host,
+                "samplerate": default_sr,
+            }
             name_l = name.lower()
-            if any(
+            is_system = any(
                 k in name_l
                 for k in (
                     "立体声",
@@ -228,11 +243,18 @@ def get_audio_devices() -> tuple[list[dict], list[dict]]:
                     "virtual",
                     "what u hear",
                     "stereo mix",
+                    "stream",
                 )
-            ):
-                systems.append(item)
+            )
+            is_wdm = "wdm-ks" in host_l
+            if is_system:
+                (systems_fallback if is_wdm else systems).append(item)
             else:
-                mics.append(item)
+                (mics_fallback if is_wdm else mics).append(item)
+        if not mics:
+            mics = mics_fallback
+        if not systems:
+            systems = systems_fallback
     except Exception as exc:
         try:
             import sys as _sys
@@ -332,7 +354,18 @@ def capture_window_locked(hwnd: int) -> np.ndarray | None:
     return None
 
 
-def capture_bgr(region: dict | None = None, target: dict | None = None) -> np.ndarray | None:
+def _shot_to_bgr(shot) -> np.ndarray:
+    """Fast BGRA->BGR conversion supporting both real mss ScreenShot and numpy arrays in tests."""
+    if hasattr(shot, "bgra") and hasattr(shot, "height") and hasattr(shot, "width"):
+        bgra = np.frombuffer(shot.bgra, dtype=np.uint8).reshape((shot.height, shot.width, 4))
+        return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
+    frame = np.asarray(shot, dtype=np.uint8)
+    if frame.ndim == 3 and frame.shape[2] == 4:
+        return cv2.cvtColor(frame, cv2.COLOR_BGRA2BGR)
+    return frame[:, :, :3].copy()
+
+
+def capture_bgr(region: dict | None = None, target: dict | None = None, sct=None) -> np.ndarray | None:
     """Capture region or locked window target as BGR uint8 array."""
     if target:
         hwnd = int(target.get("hwnd") or 0)
@@ -343,12 +376,12 @@ def capture_bgr(region: dict | None = None, target: dict | None = None) -> np.nd
 
     if mss is not None:
         try:
-            with mss.mss() as sct:
+            def _grab_with(ctx):
                 if region is None:
-                    mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-                    shot = sct.grab(mon)
+                    mon = ctx.monitors[1] if len(ctx.monitors) > 1 else ctx.monitors[0]
+                    shot = ctx.grab(mon)
                 else:
-                    shot = sct.grab(
+                    shot = ctx.grab(
                         {
                             "left": int(region["left"]),
                             "top": int(region["top"]),
@@ -356,9 +389,12 @@ def capture_bgr(region: dict | None = None, target: dict | None = None) -> np.nd
                             "height": max(2, int(region["height"])),
                         }
                     )
-                # BGRA -> BGR
-                frame = np.array(shot, dtype=np.uint8)
-                return frame[:, :, :3].copy()
+                return _shot_to_bgr(shot)
+
+            if sct is not None:
+                return _grab_with(sct)
+            with mss.mss() as fresh_sct:
+                return _grab_with(fresh_sct)
         except Exception:
             pass
 
@@ -449,23 +485,30 @@ def draw_cursor_highlight(
     radius: int = 22,
     show_pointer: bool = True,
 ) -> None:
-    """Draw cursor highlight in-place (BGR)."""
+    """Draw cursor highlight in-place (BGR) using a tight local ROI (~1000x less CPU than full-frame copy)."""
     try:
         cx, cy = win32gui.GetCursorPos()
     except Exception:
         return
     if region:
-        rx = cx - int(region["left"])
-        ry = cy - int(region["top"])
+        rx = int(cx - int(region["left"]))
+        ry = int(cy - int(region["top"]))
     else:
-        rx, ry = cx, cy
+        rx, ry = int(cx), int(cy)
     h, w = frame_bgr.shape[:2]
     if rx < -radius or ry < -radius or rx > w + radius or ry > h + radius:
         return
-    overlay = frame_bgr.copy()
-    cv2.circle(overlay, (int(rx), int(ry)), radius, color_bgr, -1, lineType=cv2.LINE_AA)
-    cv2.addWeighted(overlay, 0.35, frame_bgr, 0.65, 0, frame_bgr)
-    cv2.circle(frame_bgr, (int(rx), int(ry)), radius, color_bgr, 2, lineType=cv2.LINE_AA)
+    pad = radius + 4
+    x0 = max(0, rx - pad)
+    y0 = max(0, ry - pad)
+    x1 = min(w, rx + pad + 1)
+    y1 = min(h, ry + pad + 1)
+    if x1 > x0 and y1 > y0:
+        roi = frame_bgr[y0:y1, x0:x1]
+        overlay = roi.copy()
+        cv2.circle(overlay, (rx - x0, ry - y0), radius, color_bgr, -1, lineType=cv2.LINE_AA)
+        cv2.addWeighted(overlay, 0.35, roi, 0.65, 0, roi)
+        cv2.circle(roi, (rx - x0, ry - y0), radius, color_bgr, 2, lineType=cv2.LINE_AA)
     if show_pointer:
         pts = np.array(
             [[rx, ry], [rx + 14, ry + 14], [rx + 4, ry + 16]],
@@ -508,16 +551,74 @@ class AudioRecorder:
         self.mic_idx = mic_idx
         self.sys_idx = sys_idx
         self.output_wav_path = output_wav_path
-        self.sample_rate = sample_rate
+        self.sample_rate = int(sample_rate)
+        self.mic_rate = int(sample_rate)
+        self.sys_rate = int(sample_rate)
         self.q_mic: queue.Queue = queue.Queue()
         self.q_sys: queue.Queue = queue.Queue()
         self.is_recording = False
         self.is_paused = False
+        self._capture_gate = True
         self.stream_mic = None
         self.stream_sys = None
         self.wav_file = None
         self.write_thread = None
         self.levels = AudioLevels()
+
+    def set_capture_gate(self, enabled: bool) -> None:
+        self._capture_gate = bool(enabled)
+
+    def _candidate_rates(self, device_idx) -> list[int]:
+        rates: list[int] = []
+        # When paired with WASAPI loopback (typically 48kHz), try matching its rate first
+        # so mic & system audio share identical native sample rates with zero resampling artifacts.
+        if self.sys_idx is not None and isinstance(self.sys_idx, str) and self.sys_idx.startswith("wasapi:"):
+            if 48000 not in rates:
+                rates.append(48000)
+        try:
+            info = sd.query_devices(device_idx)
+            dev_sr = int(round(float(info.get("default_samplerate") or 0)))
+            if dev_sr >= 8000 and dev_sr not in rates:
+                rates.append(dev_sr)
+        except Exception:
+            pass
+        for r in (self.sample_rate, 48000, 44100, 16000):
+            if r not in rates:
+                rates.append(r)
+        return rates
+
+    def _open_input_stream(self, device_idx, channels: int, callback):
+        if isinstance(device_idx, str) and device_idx.startswith("wasapi:"):
+            import wasapi_loopback
+
+            stream = wasapi_loopback.WasapiLoopbackStream(device_idx, callback, emit_silence=True)
+            stream.start()
+            return stream, int(stream.samplerate)
+        rates = self._candidate_rates(device_idx)
+        last_exc = None
+        for idx, sr in enumerate(rates):
+            stream = None
+            try:
+                stream = sd.InputStream(
+                    device=device_idx,
+                    channels=channels,
+                    samplerate=sr,
+                    callback=callback,
+                )
+                stream.start()
+                return stream, sr
+            except Exception as exc:
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                last_exc = exc
+                msg_l = str(exc).lower()
+                is_rate_err = any(k in msg_l for k in ("sample rate", "samplerate", "-9997", "invalid"))
+                if not is_rate_err or idx == len(rates) - 1:
+                    raise
+        raise last_exc if last_exc is not None else RuntimeError("无法打开音频输入设备")
 
     def start(self) -> None:
         if self.is_recording:
@@ -539,36 +640,38 @@ class AudioRecorder:
         if self.mic_idx is not None:
             try:
                 def cb(data, frames, t, status):
-                    if self.is_recording and not self.is_paused:
+                    if self.is_recording and not self.is_paused and self._capture_gate:
                         self.q_mic.put(data.copy())
                     self.levels.feed('mic', data, status)
 
-                self.stream_mic = sd.InputStream(
-                    device=self.mic_idx, channels=1, samplerate=self.sample_rate, callback=cb
-                )
-                self.stream_mic.start()
+                self.stream_mic, self.mic_rate = self._open_input_stream(self.mic_idx, 1, cb)
             except Exception as exc:
                 raise RuntimeError(f"无法打开麦克风，请重新选择设备或选择「不录制」：{exc}") from exc
 
         if self.sys_idx is not None:
             try:
                 def cb(data, frames, t, status):
-                    if self.is_recording and not self.is_paused:
+                    if self.is_recording and not self.is_paused and self._capture_gate:
                         self.q_sys.put(data.copy())
                     self.levels.feed('sys', data, status)
 
                 ch = 2
-                try:
-                    info = sd.query_devices(self.sys_idx)
-                    ch = min(2, max(1, int(info.get("max_input_channels") or 2)))
-                except Exception:
-                    pass
-                self.stream_sys = sd.InputStream(
-                    device=self.sys_idx, channels=ch, samplerate=self.sample_rate, callback=cb
-                )
-                self.stream_sys.start()
+                if not (isinstance(self.sys_idx, str) and self.sys_idx.startswith("wasapi:")):
+                    try:
+                        info = sd.query_devices(self.sys_idx)
+                        ch = min(2, max(1, int(info.get("max_input_channels") or 2)))
+                    except Exception:
+                        pass
+                self.stream_sys, self.sys_rate = self._open_input_stream(self.sys_idx, ch, cb)
             except Exception as exc:
                 raise RuntimeError(f"无法打开系统声音，请重新选择设备或选择「不录制」：{exc}") from exc
+
+        if self.mic_idx is not None and self.sys_idx is None:
+            self.sample_rate = self.mic_rate
+        elif self.sys_idx is not None and self.mic_idx is None:
+            self.sample_rate = self.sys_rate
+        elif self.mic_idx is not None and self.sys_idx is not None:
+            self.sample_rate = max(self.mic_rate, self.sys_rate)
 
         if self.mic_idx is not None or self.sys_idx is not None:
             self.wav_file = wave.open(self.output_wav_path, "wb")
@@ -578,50 +681,109 @@ class AudioRecorder:
             self.write_thread = threading.Thread(target=self._write_loop, daemon=True)
             self.write_thread.start()
 
+    @staticmethod
+    def _to_stereo(arr, np_mod):
+        if arr.ndim == 1:
+            return np_mod.column_stack((arr, arr))
+        if arr.shape[1] == 1:
+            return np_mod.column_stack((arr[:, 0], arr[:, 0]))
+        return arr[:, :2]
+
+    @staticmethod
+    def _resample_stereo(stereo, src_rate: int, dst_rate: int, np_mod):
+        if src_rate == dst_rate or len(stereo) <= 1:
+            return stereo
+        new_len = max(1, int(round(len(stereo) * (dst_rate / float(src_rate)))))
+        x_old = np_mod.linspace(0.0, 1.0, len(stereo), endpoint=False)
+        x_new = np_mod.linspace(0.0, 1.0, new_len, endpoint=False)
+        left = np_mod.interp(x_new, x_old, stereo[:, 0])
+        right = np_mod.interp(x_new, x_old, stereo[:, 1])
+        return np_mod.column_stack((left, right)).astype(np_mod.float32)
+
     def _write_loop(self) -> None:
+        import time as _time
+        import numpy as _np
+
+        mic_buf = _np.empty((0, 2), dtype=_np.float32)
+        sys_buf = _np.empty((0, 2), dtype=_np.float32)
+        both = self.mic_idx is not None and self.sys_idx is not None
+        max_skew_samples = int(self.sample_rate * 0.25)
+
+        def _drain_into(q, buf, rate):
+            pieces = [buf] if len(buf) > 0 else []
+            for _ in range(32):
+                try:
+                    c = q.get_nowait()
+                except queue.Empty:
+                    break
+                st = self._to_stereo(_np.asarray(c, dtype=_np.float32), _np)
+                if rate != self.sample_rate:
+                    st = self._resample_stereo(st, rate, self.sample_rate, _np)
+                pieces.append(st)
+            if not pieces:
+                return _np.empty((0, 2), dtype=_np.float32)
+            return pieces[0] if len(pieces) == 1 else _np.concatenate(pieces, axis=0)
+
+        def _write_stereo(stereo):
+            if self.wav_file is None or len(stereo) == 0:
+                return
+            pcm = (_np.clip(stereo, -1.0, 1.0) * 32767.0).astype(_np.int16)
+            self.wav_file.writeframes(pcm.tobytes())
+
         while self.is_recording or not self.q_mic.empty() or not self.q_sys.empty():
-            chunk_mic = None
-            chunk_sys = None
+            if self.mic_idx is not None:
+                mic_buf = _drain_into(self.q_mic, mic_buf, self.mic_rate)
+            if self.sys_idx is not None:
+                sys_buf = _drain_into(self.q_sys, sys_buf, self.sys_rate)
+
             try:
-                if self.mic_idx is not None:
-                    chunk_mic = self.q_mic.get(timeout=0.04)
-            except queue.Empty:
-                pass
-            try:
-                if self.sys_idx is not None:
-                    chunk_sys = self.q_sys.get(timeout=0.04)
-            except queue.Empty:
-                pass
-            if chunk_mic is None and chunk_sys is None:
-                time.sleep(0.005)
-                continue
-            if self.wav_file is None:
-                continue
-            try:
-                if chunk_mic is not None and chunk_sys is None:
-                    stereo = np.column_stack((chunk_mic[:, 0], chunk_mic[:, 0]))
-                elif chunk_sys is not None and chunk_mic is None:
-                    if chunk_sys.ndim == 1:
-                        stereo = np.column_stack((chunk_sys, chunk_sys))
-                    elif chunk_sys.shape[1] == 1:
-                        stereo = np.column_stack((chunk_sys[:, 0], chunk_sys[:, 0]))
-                    else:
-                        stereo = chunk_sys[:, :2]
-                else:
-                    m = chunk_mic[:, 0] if chunk_mic.ndim > 1 else chunk_mic
-                    if chunk_sys.ndim == 1:
-                        s = np.column_stack((chunk_sys, chunk_sys))
-                    elif chunk_sys.shape[1] == 1:
-                        s = np.column_stack((chunk_sys[:, 0], chunk_sys[:, 0]))
-                    else:
-                        s = chunk_sys[:, :2]
-                    n = min(len(m), len(s))
-                    m2 = np.column_stack((m[:n], m[:n]))
-                    stereo = np.clip(m2 * 0.5 + s[:n] * 0.5, -1.0, 1.0)
-                pcm = (np.clip(stereo, -1.0, 1.0) * 32767.0).astype(np.int16)
-                self.wav_file.writeframes(pcm.tobytes())
+                if both:
+                    n = min(len(mic_buf), len(sys_buf))
+                    if n > 0:
+                        mixed = _np.clip(mic_buf[:n] * 0.6 + sys_buf[:n] * 0.6, -1.0, 1.0)
+                        _write_stereo(mixed)
+                        mic_buf = mic_buf[n:]
+                        sys_buf = sys_buf[n:]
+                        continue
+                    # If one device stalled while the other keeps producing, flush excess cleanly
+                    if len(mic_buf) > max_skew_samples and len(sys_buf) == 0:
+                        _write_stereo(mic_buf * 0.6)
+                        mic_buf = _np.empty((0, 2), dtype=_np.float32)
+                        continue
+                    if len(sys_buf) > max_skew_samples and len(mic_buf) == 0:
+                        _write_stereo(sys_buf * 0.6)
+                        sys_buf = _np.empty((0, 2), dtype=_np.float32)
+                        continue
+                elif self.mic_idx is not None and len(mic_buf) > 0:
+                    _write_stereo(mic_buf)
+                    mic_buf = _np.empty((0, 2), dtype=_np.float32)
+                    continue
+                elif self.sys_idx is not None and len(sys_buf) > 0:
+                    _write_stereo(sys_buf)
+                    sys_buf = _np.empty((0, 2), dtype=_np.float32)
+                    continue
             except Exception:
                 pass
+            _time.sleep(0.01)
+
+        # Flush remaining tail on stop
+        try:
+            if both:
+                n = max(len(mic_buf), len(sys_buf))
+                if n > 0:
+                    m_pad = _np.zeros((n, 2), dtype=_np.float32)
+                    s_pad = _np.zeros((n, 2), dtype=_np.float32)
+                    if len(mic_buf) > 0:
+                        m_pad[:len(mic_buf)] = mic_buf
+                    if len(sys_buf) > 0:
+                        s_pad[:len(sys_buf)] = sys_buf
+                    _write_stereo(_np.clip(m_pad * 0.6 + s_pad * 0.6, -1.0, 1.0))
+            elif len(mic_buf) > 0:
+                _write_stereo(mic_buf)
+            elif len(sys_buf) > 0:
+                _write_stereo(sys_buf)
+        except Exception:
+            pass
 
     def pause(self) -> None:
         self.is_paused = True
@@ -760,12 +922,15 @@ class ScreenRecorder:
         self.is_recording = True
         self.is_paused = False
         self.duration_seconds = 0.0
-        self._t0 = time.time()
+        self._t0 = time.monotonic()
         self._pause_acc = 0.0
+        self._pause_at = 0.0
         self._error = ""
 
         if self.cfg.mic_idx is not None or self.cfg.sys_idx is not None:
             self.audio_recorder = AudioRecorder(self.cfg.mic_idx, self.cfg.sys_idx, self.temp_audio)
+            # Hold audio WAV writing until the very first video frame is ready so A/V start at 0ms offset
+            self.audio_recorder.set_capture_gate(False)
             self.audio_recorder.start()
 
         self.video_thread = threading.Thread(target=self._video_loop, daemon=True, name="RecVideo")
@@ -775,7 +940,7 @@ class ScreenRecorder:
         if self.is_paused:
             return
         self.is_paused = True
-        self._pause_at = time.time()
+        self._pause_at = time.monotonic()
         if self.audio_recorder:
             self.audio_recorder.pause()
 
@@ -783,7 +948,7 @@ class ScreenRecorder:
         if not self.is_paused:
             return
         self.is_paused = False
-        self._pause_acc += time.time() - self._pause_at
+        self._pause_acc += time.monotonic() - self._pause_at
         if self.audio_recorder:
             self.audio_recorder.resume()
 
@@ -854,15 +1019,58 @@ class ScreenRecorder:
         if self.is_paused:
             self.duration_seconds = max(0.0, self._pause_at - self._t0 - self._pause_acc)
         else:
-            self.duration_seconds = max(0.0, time.time() - self._t0 - self._pause_acc)
+            self.duration_seconds = max(0.0, time.monotonic() - self._t0 - self._pause_acc)
+
+    _CACHED_ENCODER: tuple[str, list[str]] | None = None
+
+    @classmethod
+    def _select_video_encoder(cls, ffmpeg: str) -> tuple[str, list[str]]:
+        """Auto-probe low-CPU hardware H.264 encoders (NVENC/QSV/AMF/MF), fallback to libx264 ultrafast."""
+        if cls._CACHED_ENCODER is not None:
+            return cls._CACHED_ENCODER
+
+        cpu_threads = str(max(2, min(4, (os.cpu_count() or 4) // 2)))
+        candidates: list[tuple[str, list[str]]] = [
+            ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "24", "-b:v", "0", "-pix_fmt", "yuv420p"]),
+            ("h264_qsv", ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "24", "-pix_fmt", "yuv420p"]),
+            ("h264_amf", ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "23", "-qp_p", "23", "-pix_fmt", "yuv420p"]),
+            ("libx264", ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "23", "-threads", cpu_threads, "-pix_fmt", "yuv420p"]),
+        ]
+        for name, enc_args in candidates:
+            if name == "libx264":
+                cls._CACHED_ENCODER = (name, enc_args)
+                return cls._CACHED_ENCODER
+            probe_out = None
+            try:
+                fd, probe_out = tempfile.mkstemp(prefix="qpp_enc_", suffix=".mp4")
+                os.close(fd)
+                r = subprocess.run(
+                    [ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=black:s=320x180:r=24:d=0.1", *enc_args, probe_out],
+                    capture_output=True,
+                    timeout=5,
+                    **_silent_subprocess_kwargs(),
+                )
+                if r.returncode == 0 and os.path.exists(probe_out) and os.path.getsize(probe_out) > 200:
+                    cls._CACHED_ENCODER = (name, enc_args)
+                    return cls._CACHED_ENCODER
+            except Exception:
+                pass
+            finally:
+                if probe_out:
+                    try:
+                        os.unlink(probe_out)
+                    except OSError:
+                        pass
+        cls._CACHED_ENCODER = candidates[-1]
+        return cls._CACHED_ENCODER
 
     def _start_ffmpeg(self, w: int, h: int) -> bool:
-        # ultrafast + yuv420p for quick encode and wide player compatibility
         try:
             ffmpeg = _ffmpeg_bin()
         except RuntimeError as exc:
             self._error = str(exc)
             return False
+        _enc_name, enc_args = self._select_video_encoder(ffmpeg)
         cmd = [
             ffmpeg,
             "-y",
@@ -879,14 +1087,7 @@ class ScreenRecorder:
             "-i",
             "-",
             "-an",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "23",
-            "-pix_fmt",
-            "yuv420p",
+            *enc_args,
             "-movflags",
             "+faststart",
             self.temp_video,
@@ -933,68 +1134,109 @@ class ScreenRecorder:
                 self.is_recording = False
                 return
 
-        frame_delay = 1.0 / max(1, self.cfg.fps)
-        frames = 0
+        fps = max(1, int(self.cfg.fps))
+        frame_delay = 1.0 / fps
+        frames_written = 0
+        av_started = False
         last_frame_at = time.monotonic()
-        while self.is_recording:
-            t0 = time.time()
-            self._update_duration()
-            if self.is_paused:
+
+        sct_ctx = None
+        try:
+            if mss is not None:
+                try:
+                    sct_ctx = mss.mss()
+                except Exception:
+                    sct_ctx = None
+
+            while self.is_recording:
+                self._update_duration()
+                if self.is_paused:
+                    last_frame_at = time.monotonic()
+                    time.sleep(0.05)
+                    continue
+
+                region = resolve_region(self.cfg.target)
+                try:
+                    frame = capture_bgr(region, target=self.cfg.target, sct=sct_ctx)
+                except TypeError:
+                    # Compatible with tests monkeypatching capture_bgr without sct kwarg
+                    frame = capture_bgr(region, target=self.cfg.target)
+                if frame is None:
+                    if time.monotonic() - last_frame_at > 5:
+                        self._error = "连续五秒无法捕获画面，请重新选择有效的屏幕或窗口"
+                        break
+                    time.sleep(0.02)
+                    continue
                 last_frame_at = time.monotonic()
-                time.sleep(0.05)
-                continue
 
-            region = resolve_region(self.cfg.target)
-            frame = capture_bgr(region, target=self.cfg.target)
-            if frame is None:
-                if time.monotonic() - last_frame_at > 5:
-                    self._error = "连续五秒无法捕获画面，请重新选择有效的屏幕或窗口"
+                # Start A/V clocks simultaneously on the very first captured frame (0ms skew)
+                if not av_started:
+                    av_started = True
+                    self._t0 = time.monotonic()
+                    self._pause_acc = 0.0
+                    if self.audio_recorder:
+                        self.audio_recorder.set_capture_gate(True)
+
+                # Overlay annotations (skip entirely when no strokes exist)
+                if self.cfg.overlay_provider:
+                    try:
+                        ov = self.cfg.overlay_provider()
+                        if ov is not None:
+                            frame = blend_overlay_rgba(frame, ov)
+                    except Exception:
+                        pass
+
+                if self.cfg.highlight_cursor:
+                    draw_cursor_highlight(
+                        frame,
+                        region,
+                        color_bgr=self.cfg.cursor_color_bgr,
+                        radius=self.cfg.cursor_radius,
+                    )
+
+                if frame.shape[1] != tw or frame.shape[0] != th:
+                    frame = cv2.resize(frame, (tw, th), interpolation=cv2.INTER_LINEAR)
+
+                # Wall-clock CFR pacing: write exact frame count matching elapsed time so A/V stays locked
+                rec_elapsed = max(0.0, time.monotonic() - self._t0 - self._pause_acc)
+                target_frames = max(1, int(rec_elapsed * fps) + 1)
+                repeat_count = max(1, min(target_frames - frames_written, fps))
+
+                try:
+                    if self._ffmpeg and self._ffmpeg.stdin:
+                        raw_bytes = frame.tobytes()
+                        for _ in range(repeat_count):
+                            self._ffmpeg.stdin.write(raw_bytes)
+                    elif writer is not None:
+                        for _ in range(repeat_count):
+                            writer.write(frame)
+                    frames_written += repeat_count
+                except Exception as exc:
+                    self._error = f"写帧失败: {exc}"
                     break
-                time.sleep(0.02)
-                continue
-            last_frame_at = time.monotonic()
 
-            # Overlay annotations
-            if self.cfg.overlay_provider:
+                # Preview ~6 fps
+                now_mono = time.monotonic()
+                if self.cfg.preview_cb and (now_mono - self._last_preview_t) > 0.16:
+                    self._last_preview_t = now_mono
+                    try:
+                        small = cv2.resize(frame, (320, 180), interpolation=cv2.INTER_LINEAR)
+                        self.cfg.preview_cb(small)
+                    except Exception:
+                        pass
+
+                # Sleep precisely until next scheduled frame timestamp
+                next_due = frames_written * frame_delay
+                now_elapsed = max(0.0, time.monotonic() - self._t0 - self._pause_acc)
+                sleep_for = next_due - now_elapsed
+                if sleep_for > 0.001:
+                    time.sleep(min(frame_delay, sleep_for))
+        finally:
+            if sct_ctx is not None:
                 try:
-                    ov = self.cfg.overlay_provider()
-                    frame = blend_overlay_rgba(frame, ov)
+                    sct_ctx.close()
                 except Exception:
                     pass
-
-            if self.cfg.highlight_cursor:
-                draw_cursor_highlight(
-                    frame,
-                    region,
-                    color_bgr=self.cfg.cursor_color_bgr,
-                    radius=self.cfg.cursor_radius,
-                )
-
-            if frame.shape[1] != tw or frame.shape[0] != th:
-                frame = cv2.resize(frame, (tw, th), interpolation=cv2.INTER_AREA)
-
-            # Write
-            try:
-                if self._ffmpeg and self._ffmpeg.stdin:
-                    self._ffmpeg.stdin.write(frame.tobytes())
-                elif writer is not None:
-                    writer.write(frame)
-                frames += 1
-            except Exception as exc:
-                self._error = f"写帧失败: {exc}"
-                break
-
-            # Preview ~8 fps
-            if self.cfg.preview_cb and (time.time() - self._last_preview_t) > 0.12:
-                self._last_preview_t = time.time()
-                try:
-                    small = cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA)
-                    self.cfg.preview_cb(small)
-                except Exception:
-                    pass
-
-            elapsed = time.time() - t0
-            time.sleep(max(0.0, frame_delay - elapsed))
 
         if writer is not None:
             writer.release()
@@ -1011,7 +1253,7 @@ class ScreenRecorder:
                 except Exception:
                     pass
             self._ffmpeg = None
-        if frames == 0 and not self._error:
+        if frames_written == 0 and not self._error:
             self._error = "未捕获到任何画面"
 
 

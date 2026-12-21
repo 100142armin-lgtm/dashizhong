@@ -64,10 +64,13 @@ foreach ($name in $buildOnlyDirectories) {
 }
 
 $appFiles = @(
-    "alarm_sounds.py", "autostart.py", "bookmarks_vault.py", "bookmarks_browser_bridge.py", "bookmarks_ui.py", "cleaner.py", "hotkeys.py", "main.py",
-    "media_player_ui.py", "productivity.py", "recorder_ui.py", "screen_recorder.py",
-    "screenshot_app.py", "settings_ui.py", "simple_boards.py", "skin.py", "storage.py",
-    "theme.py", "world_clock_ui.py", "logo.ico", "logo.png", "VERSION"
+    "alarm_sounds.py", "audio_monitor.py", "audio_monitor_ui.py", "autostart.py",
+    "bookmarks_vault.py", "bookmarks_browser_bridge.py", "bookmarks_ui.py", "cleaner.py",
+    "gdrive_uploader.py", "hotkeys.py", "main.py", "media_player_ui.py", "productivity.py",
+    "recorder_ui.py", "screen_recorder.py", "wasapi_loopback.py", "screenshot_app.py", "settings_ui.py",
+    "simple_boards.py", "skin.py", "storage.py", "theme.py", "update_checker.py",
+    "update_dialog.py", "world_clock_ui.py", "youtube_webview_player.py",
+    "yt_feed_monitor.py", "logo.ico", "logo.png", "VERSION"
 )
 foreach ($name in $appFiles) {
     Copy-Item -LiteralPath (Join-Path $repoRoot $name) -Destination $appOut.FullName

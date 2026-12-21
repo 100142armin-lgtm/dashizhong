@@ -23,6 +23,7 @@ internal static class ClockAlarmLauncher
         return memory;
     }
 
+    [STAThread]
     public static int Main()
     {
         string root = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory);

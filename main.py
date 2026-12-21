@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import traceback
@@ -65,8 +66,6 @@ def _install_exception_hooks() -> Path:
 
 
 def _get_video_from_argv() -> str | None:
-    import sys
-    import os
     for arg in sys.argv[1:]:
         if arg in ("-B", "-u", "-d", "--play") or arg.endswith(".py"):
             continue
@@ -247,9 +246,27 @@ class ClockAlarmApp(QObject):
         return windows
 
     def start_screenshot_region(self) -> None:
+        import time as _time
+
         if self._screenshot_active:
-            return
+            # Recover automatically only if previous screenshot editor died/closed without callback
+            # after startup grace window (so rapid double-tap never queues two editors).
+            started_at = getattr(self, "_screenshot_started_at", 0.0)
+            if (_time.monotonic() - started_at) < 1.5:
+                return
+            try:
+                import screenshot_app
+                ed = getattr(screenshot_app, "_EDITOR_REF", None)
+                if ed is not None and ed.isVisible():
+                    ed.raise_()
+                    ed.activateWindow()
+                    ed.setFocus()
+                    return
+            except Exception:
+                pass
+            self._screenshot_active = False
         self._screenshot_active = True
+        self._screenshot_started_at = _time.monotonic()
         hidden_windows = []
 
         def restore_windows(_image=None) -> None:
@@ -294,7 +311,9 @@ class ClockAlarmApp(QObject):
                     if window.isVisible():
                         hidden_windows.append(window)
                         window.hide()
-            QTimer.singleShot(30, launch)
+                QTimer.singleShot(30, launch)
+            else:
+                QTimer.singleShot(0, launch)
         except Exception as exc:
             restore_windows()
             QMessageBox.warning(None, "截图失败", str(exc))
@@ -329,6 +348,8 @@ class ClockAlarmApp(QObject):
 
         if self.world_clock_board is None:
             self.world_clock_board = FloatingWorldClock(self.store.state, host=self)
+        if getattr(self.world_clock_board, "_edge_collapsed", False):
+            self.world_clock_board.expand_from_edge(animate=True)
         self.world_clock_board.show()
         self.world_clock_board.raise_()
         self.world_clock_board.activateWindow()
@@ -476,11 +497,11 @@ class ClockAlarmApp(QObject):
                     if getattr(self, "tray", None):
                         self.tray.showMessage(
                             f"发现新版本 Clock/Alarm v{info.latest_version}",
-                            "点击查看更新详情并前往下载新版本",
+                            "点击查看更新详情并一键升级新版本",
                             QSystemTrayIcon.MessageIcon.Information,
                             10000,
                         )
-                    if interactive:
+                    if interactive or os.environ.get("QT_QPA_PLATFORM") != "offscreen":
                         self.show_update_dialog(info)
             elif interactive:
                 QMessageBox.information(
@@ -508,7 +529,7 @@ class ClockAlarmApp(QObject):
             self.store.state.setdefault("prefs", {})["ignored_update_version"] = ver
             self.store.save_state()
 
-        dlg = UpdateDialog(info, on_ignore=on_ignore)
+        dlg = UpdateDialog(info, on_ignore=on_ignore, on_before_install=self.quit)
         dlg.exec()
 
     def show_settings(self) -> None:

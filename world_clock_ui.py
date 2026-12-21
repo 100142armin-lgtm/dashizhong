@@ -5,11 +5,13 @@ import uuid
 import os
 import sys
 from pathlib import Path
-from PyQt6.QtCore import Qt, QTimer, QPoint, QTime, QSize
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QIcon, QFontDatabase, QMouseEvent, QGuiApplication
+from PyQt6.QtCore import Qt, QTimer, QPoint, QTime, QSize, QPropertyAnimation, QEasingCurve
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QIcon, QFontDatabase, QMouseEvent, QGuiApplication, QCursor
 from PyQt6.QtWidgets import (
+    QApplication,
     QDialog,
     QWidget,
+    QWidgetAction,
     QVBoxLayout,
     QLabel,
     QHBoxLayout,
@@ -17,6 +19,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizeGrip,
+    QSlider,
     QTabWidget,
     QStackedWidget,
     QFrame,
@@ -27,6 +30,7 @@ from PyQt6.QtWidgets import (
     QTimeEdit,
     QCheckBox,
     QGridLayout,
+    QGraphicsOpacityEffect,
     QSizePolicy,
     QAbstractItemView,
     QCompleter,
@@ -321,11 +325,29 @@ class FloatingWorldClock(QWidget):
                 QFontDatabase.addApplicationFont(str(fpath))
                 break
 
-        self.is_pinned = True
+        panel_cfg = self.state_dict.get("clock_panel") if isinstance(self.state_dict.get("clock_panel"), dict) else {}
+        self._bg_opacity = max(0, min(100, int(panel_cfg.get("bg_opacity", 100))))
+        self._always_on_top = bool(panel_cfg.get("always_on_top", True))
+        self._edge_auto_hide = bool(panel_cfg.get("edge_auto_hide", False))
+        self._dock_edge: str | None = None
+        self._edge_collapsed = False
+        self._edge_leave_since = 0.0
+        self._edge_anim: QPropertyAnimation | None = None
+        self._prefs_save_timer = QTimer(self)
+        self._prefs_save_timer.setSingleShot(True)
+        self._prefs_save_timer.setInterval(350)
+        self._prefs_save_timer.timeout.connect(self._flush_panel_prefs)
+        self._edge_timer = QTimer(self)
+        self._edge_timer.setInterval(150)
+        self._edge_timer.timeout.connect(self._edge_hover_tick)
+
+        self.is_pinned = self._always_on_top
         self._drag_pos = None
 
         # Set window flags FIRST, without calling show() yet
-        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+        if self._always_on_top:
+            flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.resize(680, 430)
@@ -352,93 +374,7 @@ class FloatingWorldClock(QWidget):
         # autoFillBackground is REQUIRED for QFrame to paint its CSS background
         # inside a WA_TranslucentBackground parent window
         self.bg_widget.setAutoFillBackground(False)
-        self.bg_widget.setStyleSheet("""
-            QFrame#bg_widget {
-                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #141c2b, stop:0.5 #0d1522, stop:1 #060b13);
-                border: 1px solid rgba(255, 255, 255, 0.12);
-                border-radius: 16px;
-            }
-            QFrame#bg_widget QLabel {
-                color: #ffffff;
-            }
-            QFrame#bg_widget QCheckBox {
-                color: #ffffff;
-            }
-            QFrame#timeHero {
-                background: qradialgradient(cx:0.5, cy:0.4, radius:0.8, fx:0.5, fy:0.4, stop:0 #091322, stop:1 #03070f);
-                border: 1px solid rgba(56, 189, 248, 0.28);
-                border-radius: 12px;
-            }
-            QFrame#detailsPanel {
-                background: rgba(8, 18, 25, 0.96);
-                border: 1px solid rgba(56, 189, 248, 0.22);
-                border-radius: 12px;
-            }
-            QSpinBox, QComboBox, QLineEdit, QTimeEdit, QListWidget {
-                background: #020617; color: #f8fafc;
-                border: 1px solid #00e5ff; border-radius: 6px;
-                padding: 4px; min-height: 28px; font-size: 13px;
-            }
-            QComboBox QAbstractItemView {
-                background-color: #0d1b2a;
-                color: #ffffff;
-                selection-background-color: #0284c7;
-                selection-color: #ffffff;
-                border: 1px solid #00e5ff;
-                outline: none;
-                padding: 4px;
-            }
-            QComboBox QAbstractItemView::item {
-                min-height: 28px;
-                padding: 6px 10px;
-                color: #ffffff;
-                background-color: #0d1b2a;
-            }
-            QComboBox QAbstractItemView::item:selected {
-                background-color: #0284c7;
-                color: #ffffff;
-            }
-            QComboBox QAbstractItemView::item:hover {
-                background-color: #0369a1;
-                color: #ffffff;
-            }
-            QComboBox::drop-down { border: none; }
-            QComboBox::down-arrow { width: 10px; height: 10px; }
-            QListWidget::item { padding: 8px; border-radius: 6px; margin: 2px; background: rgba(0,0,0,0.5); border: 1px solid rgba(0,229,255,0.1); color: #f8fafc; }
-            QListWidget::item:selected { background: rgba(0,229,255,0.2); border: 1px solid #00e5ff; }
-            QPushButton {
-                background: rgba(0, 229, 255, 0.15); color: #00e5ff; border: 1px solid #00e5ff;
-                font-weight: bold; font-size: 12px; padding: 6px 12px; border-radius: 6px;
-            }
-            QPushButton:hover { background: rgba(0, 229, 255, 0.3); color: #ffffff; }
-            QPushButton#sectionButton {
-                background: transparent; color: #8ea6b4;
-                border: none; border-radius: 8px; padding: 7px 12px;
-                font-size: 12px; font-weight: 700;
-            }
-            QPushButton#sectionButton:hover { background: rgba(56,189,248,0.10); color: #e0f2fe; }
-            QPushButton#sectionButton:checked { background: rgba(56,189,248,0.16); color: #67e8f9; }
-            QPushButton#overlayButton {
-                background: rgba(255, 255, 255, 0.08); color: #38bdf8;
-                border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 6px; padding: 2px 6px;
-                font-size: 12px; font-weight: 800;
-            }
-            QPushButton#overlayButton:hover { background: rgba(56, 189, 248, 0.25); color: #ffffff; }
-            QPushButton#windowButton {
-                background: transparent; border: none; border-radius: 8px;
-                color: #94a3b8; padding: 0; font-size: 16px; font-weight: 700;
-            }
-            QPushButton#windowButton:hover { background: rgba(148,163,184,0.16); color: #ffffff; }
-            QPushButton#closeButton {
-                background: transparent; border: none; border-radius: 8px;
-                color: #94a3b8; padding: 0; font-size: 19px; font-weight: 500;
-            }
-            QPushButton#closeButton:hover { background: #c42b1c; color: #ffffff; }
-            QPushButton#danger {
-                background: rgba(255, 0, 60, 0.15); color: #ff003c; border: 1px solid #ff003c;
-            }
-            QPushButton#danger:hover { background: rgba(255, 0, 60, 0.3); color: #ffffff; }
-        """)
+        self.bg_widget.setStyleSheet(self._build_bg_stylesheet(self._bg_opacity))
         self.bg_layout = QVBoxLayout(self.bg_widget)
         self.bg_layout.setContentsMargins(3, 3, 3, 3)
         self.bg_layout.setSpacing(4)
@@ -450,8 +386,30 @@ class FloatingWorldClock(QWidget):
         self.feature_toggle_btn.setParent(self.time_hero)
         self.feature_toggle_btn.setObjectName("overlayButton")
         self.feature_toggle_btn.setFixedSize(28, 22)
-        self.feature_toggle_btn.setToolTip("快捷功能菜单")
+        self.feature_toggle_btn.setToolTip("快捷功能与面板外观菜单（右键时钟也可打开 · Alt+滚轮调透明）")
         self.feature_toggle_btn.clicked.connect(self._toggle_feature_menu)
+        self._menu_btn_fx = QGraphicsOpacityEffect(self.feature_toggle_btn)
+        self._menu_btn_fx.setOpacity(0.0)
+        self.feature_toggle_btn.setGraphicsEffect(self._menu_btn_fx)
+        self._menu_btn_anim = QPropertyAnimation(self._menu_btn_fx, b"opacity", self)
+        self._menu_btn_anim.setDuration(160)
+        self._menu_btn_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._menu_btn_anim.finished.connect(self._on_menu_btn_anim_finished)
+        self._menu_btn_target_visible = False
+        self.feature_toggle_btn.hide()
+
+        self._hud_pill = QLabel("", self.time_hero)
+        self._hud_pill.setStyleSheet(
+            "background: rgba(15, 23, 42, 230); color: #38bdf8; "
+            "border: 1px solid rgba(56, 189, 248, 0.55); border-radius: 8px; "
+            "padding: 4px 10px; font-size: 11px; font-weight: 700;"
+        )
+        self._hud_pill.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._hud_pill.hide()
+        self._hud_hide_timer = QTimer(self)
+        self._hud_hide_timer.setSingleShot(True)
+        self._hud_hide_timer.setInterval(1500)
+        self._hud_hide_timer.timeout.connect(self._hud_pill.hide)
 
         from bookmarks_ui import BookmarkOrbWidget
         from bookmarks_vault import get_bookmarks_vault
@@ -783,7 +741,305 @@ class FloatingWorldClock(QWidget):
         layout.addWidget(self.local_date)
         return hero
 
-    def _toggle_feature_menu(self) -> None:
+    @staticmethod
+    def _build_bg_stylesheet(bg_opacity_pct: int) -> str:
+        """Build clock panel stylesheet scaling ONLY background/border alpha while keeping digits crisp."""
+        pct = max(0, min(100, int(bg_opacity_pct)))
+        # IMPORTANT: In Qt QSS, rgba(r,g,b,1) is parsed as 1.0 (100% opaque)!
+        # Always format alpha as an explicit float in [0.008, 1.000] so 0% stays
+        # visually pure-transparent while Windows still hit-tests drag/right-click.
+        a_outer = "0.008" if pct == 0 else f"{pct / 100.0:.3f}"
+        a_hero = "0.008" if pct == 0 else f"{pct / 100.0:.3f}"
+        if pct == 0:
+            outer_border = "none"
+            hero_border = "none"
+        else:
+            ob = round(0.14 * (0.25 + 0.75 * pct / 100.0), 3)
+            hb = round(0.32 * (0.25 + 0.75 * pct / 100.0), 3)
+            outer_border = f"1px solid rgba(255, 255, 255, {ob:.3f})"
+            hero_border = f"1px solid rgba(56, 189, 248, {hb:.3f})"
+        return f"""
+            QFrame#bg_widget {{
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                    stop:0 rgba(20, 28, 43, {a_outer}),
+                    stop:0.5 rgba(13, 21, 34, {a_outer}),
+                    stop:1 rgba(6, 11, 19, {a_outer}));
+                border: {outer_border};
+                border-radius: 16px;
+            }}
+            QFrame#bg_widget QLabel {{
+                color: #ffffff;
+            }}
+            QFrame#bg_widget QCheckBox {{
+                color: #ffffff;
+            }}
+            QFrame#timeHero {{
+                background: qradialgradient(cx:0.5, cy:0.4, radius:0.8, fx:0.5, fy:0.4,
+                    stop:0 rgba(9, 19, 34, {a_hero}),
+                    stop:1 rgba(3, 7, 15, {a_hero}));
+                border: {hero_border};
+                border-radius: 12px;
+            }}
+            QFrame#detailsPanel {{
+                background: rgba(8, 18, 25, 0.96);
+                border: 1px solid rgba(56, 189, 248, 0.22);
+                border-radius: 12px;
+            }}
+            QSpinBox, QComboBox, QLineEdit, QTimeEdit, QListWidget {{
+                background: #020617; color: #f8fafc;
+                border: 1px solid #00e5ff; border-radius: 6px;
+                padding: 4px; min-height: 28px; font-size: 13px;
+            }}
+            QComboBox QAbstractItemView {{
+                background-color: #0d1b2a;
+                color: #ffffff;
+                selection-background-color: #0284c7;
+                selection-color: #ffffff;
+                border: 1px solid #00e5ff;
+                outline: none;
+                padding: 4px;
+            }}
+            QComboBox QAbstractItemView::item {{
+                min-height: 28px;
+                padding: 6px 10px;
+                color: #ffffff;
+                background-color: #0d1b2a;
+            }}
+            QComboBox QAbstractItemView::item:selected {{
+                background-color: #0284c7;
+                color: #ffffff;
+            }}
+            QComboBox QAbstractItemView::item:hover {{
+                background-color: #0369a1;
+                color: #ffffff;
+            }}
+            QComboBox::drop-down {{ border: none; }}
+            QComboBox::down-arrow {{ width: 10px; height: 10px; }}
+            QListWidget::item {{ padding: 8px; border-radius: 6px; margin: 2px; background: rgba(0,0,0,0.5); border: 1px solid rgba(0,229,255,0.1); color: #f8fafc; }}
+            QListWidget::item:selected {{ background: rgba(0,229,255,0.2); border: 1px solid #00e5ff; }}
+            QPushButton {{
+                background: rgba(0, 229, 255, 0.15); color: #00e5ff; border: 1px solid #00e5ff;
+                font-weight: bold; font-size: 12px; padding: 6px 12px; border-radius: 6px;
+            }}
+            QPushButton:hover {{ background: rgba(0, 229, 255, 0.3); color: #ffffff; }}
+            QPushButton#sectionButton {{
+                background: transparent; color: #8ea6b4;
+                border: none; border-radius: 8px; padding: 7px 12px;
+                font-size: 12px; font-weight: 700;
+            }}
+            QPushButton#sectionButton:hover {{ background: rgba(56,189,248,0.10); color: #e0f2fe; }}
+            QPushButton#sectionButton:checked {{ background: rgba(56,189,248,0.16); color: #67e8f9; }}
+            QPushButton#overlayButton {{
+                background: rgba(255, 255, 255, 0.08); color: #38bdf8;
+                border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 6px; padding: 2px 6px;
+                font-size: 12px; font-weight: 800;
+            }}
+            QPushButton#overlayButton:hover {{ background: rgba(56, 189, 248, 0.25); color: #ffffff; }}
+            QPushButton#windowButton {{
+                background: transparent; border: none; border-radius: 8px;
+                color: #94a3b8; padding: 0; font-size: 16px; font-weight: 700;
+            }}
+            QPushButton#windowButton:hover {{ background: rgba(148,163,184,0.16); color: #ffffff; }}
+            QPushButton#closeButton {{
+                background: transparent; border: none; border-radius: 8px;
+                color: #94a3b8; padding: 0; font-size: 19px; font-weight: 500;
+            }}
+            QPushButton#closeButton:hover {{ background: #c42b1c; color: #ffffff; }}
+            QPushButton#danger {{
+                background: rgba(255, 0, 60, 0.15); color: #ff003c; border: 1px solid #ff003c;
+            }}
+            QPushButton#danger:hover {{ background: rgba(255, 0, 60, 0.3); color: #ffffff; }}
+        """
+
+    def _schedule_save_panel_prefs(self) -> None:
+        cfg = self.state_dict.setdefault("clock_panel", {})
+        if isinstance(cfg, dict):
+            cfg["bg_opacity"] = int(self._bg_opacity)
+            cfg["always_on_top"] = bool(self._always_on_top)
+            cfg["edge_auto_hide"] = bool(self._edge_auto_hide)
+        self._prefs_save_timer.start()
+
+    def _flush_panel_prefs(self) -> None:
+        save_fn = getattr(getattr(self.host, "store", None), "save_state", None)
+        if callable(save_fn):
+            try:
+                save_fn()
+            except Exception:
+                pass
+
+    def _show_hud(self, text: str) -> None:
+        if not hasattr(self, "_hud_pill") or not hasattr(self, "time_hero"):
+            return
+        self._hud_pill.setText(text)
+        self._hud_pill.adjustSize()
+        x = max(44, self.time_hero.width() - self._hud_pill.width() - 12)
+        self._hud_pill.move(x, 10)
+        self._hud_pill.show()
+        self._hud_pill.raise_()
+        self._hud_hide_timer.start()
+
+    def set_bg_opacity(self, pct: int, *, save: bool = True, show_hud: bool = False) -> None:
+        pct = max(0, min(100, int(pct)))
+        self._bg_opacity = pct
+        self.bg_widget.setStyleSheet(self._build_bg_stylesheet(pct))
+        if save:
+            self._schedule_save_panel_prefs()
+        if show_hud:
+            label = "🎨 纯数字透明底 (0%)" if pct == 0 else f"🎨 背景不透明度 {pct}%"
+            self._show_hud(label)
+
+    def set_always_on_top(self, enabled: bool, *, save: bool = True) -> None:
+        enabled = bool(enabled)
+        self._always_on_top = enabled
+        self.is_pinned = enabled
+        geom = self.geometry()
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
+        if was_visible:
+            self.setGeometry(geom)
+            self.show()
+            if enabled:
+                self.raise_()
+        if save:
+            self._schedule_save_panel_prefs()
+        self._show_hud("📌 已开启始终置顶" if enabled else "📌 已取消置顶（不挡其他窗口）")
+
+    def set_edge_auto_hide(self, enabled: bool, *, save: bool = True) -> None:
+        enabled = bool(enabled)
+        self._edge_auto_hide = enabled
+        if not enabled:
+            self._edge_timer.stop()
+            if self._edge_collapsed:
+                self.expand_from_edge(animate=True)
+            self._dock_edge = None
+            self._show_hud("🧲 已关闭贴边自动隐藏")
+        else:
+            edge = self._detect_and_snap_edge()
+            if edge:
+                self._edge_timer.start()
+                self._show_hud("🧲 已吸附边缘，鼠标移开自动收起")
+            else:
+                self._show_hud("🧲 贴边隐藏已开：拖至屏幕上/左/右边缘自动收起")
+        if save:
+            self._schedule_save_panel_prefs()
+
+    def _current_screen_avail(self):
+        scr = QGuiApplication.screenAt(self.frameGeometry().center()) or QGuiApplication.primaryScreen()
+        return scr.availableGeometry() if scr else None
+
+    def _detect_and_snap_edge(self) -> str | None:
+        avail = self._current_screen_avail()
+        if avail is None:
+            return None
+        geo = self.frameGeometry()
+        snap_dist = 24
+        edge = None
+        nx, ny = geo.x(), geo.y()
+        if geo.top() - avail.top() <= snap_dist:
+            edge = "top"
+            ny = avail.top()
+        elif geo.left() - avail.left() <= snap_dist:
+            edge = "left"
+            nx = avail.left()
+        elif avail.right() - geo.right() <= snap_dist:
+            edge = "right"
+            nx = avail.right() - geo.width() + 1
+        self._dock_edge = edge
+        if edge is not None:
+            self.move(nx, ny)
+            self._edge_collapsed = False
+            self._edge_leave_since = 0.0
+            if self._edge_auto_hide and not self._edge_timer.isActive():
+                self._edge_timer.start()
+        else:
+            self._edge_timer.stop()
+        return edge
+
+    def _animate_to_pos(self, target: QPoint, animate: bool = True) -> None:
+        if self._edge_anim is not None:
+            try:
+                self._edge_anim.stop()
+            except Exception:
+                pass
+        if not animate or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            self.move(target)
+            return
+        anim = QPropertyAnimation(self, b"pos", self)
+        anim.setDuration(180)
+        anim.setStartValue(self.pos())
+        anim.setEndValue(target)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._edge_anim = anim
+        anim.start()
+
+    def collapse_to_edge(self, animate: bool = True) -> None:
+        if not self._edge_auto_hide or not self._dock_edge or self._edge_collapsed:
+            return
+        avail = self._current_screen_avail()
+        if avail is None:
+            return
+        peek = 8
+        cur = self.pos()
+        if self._dock_edge == "top":
+            target = QPoint(cur.x(), avail.top() - self.height() + peek)
+        elif self._dock_edge == "left":
+            target = QPoint(avail.left() - self.width() + peek, cur.y())
+        else:
+            target = QPoint(avail.right() - peek + 1, cur.y())
+        self._edge_collapsed = True
+        self._animate_to_pos(target, animate=animate)
+
+    def expand_from_edge(self, animate: bool = True) -> None:
+        if not self._dock_edge:
+            self._edge_collapsed = False
+            return
+        avail = self._current_screen_avail()
+        if avail is None:
+            return
+        cur = self.pos()
+        if self._dock_edge == "top":
+            target = QPoint(cur.x(), avail.top())
+        elif self._dock_edge == "left":
+            target = QPoint(avail.left(), cur.y())
+        else:
+            target = QPoint(avail.right() - self.width() + 1, cur.y())
+        self._edge_collapsed = False
+        self._edge_leave_since = 0.0
+        self._animate_to_pos(target, animate=animate)
+
+    def _edge_hover_tick(self) -> None:
+        if not self._edge_auto_hide or not self._dock_edge or not self.isVisible():
+            return
+        if self._drag_pos is not None or self._resize_dir is not None:
+            return
+        if QApplication.activePopupWidget() is not None:
+            self._edge_leave_since = 0.0
+            return
+        bm_panel = getattr(self, "bookmarks_panel", None)
+        if bm_panel is not None and bm_panel.isVisible():
+            self._edge_leave_since = 0.0
+            if self._edge_collapsed:
+                self.expand_from_edge(animate=True)
+            return
+
+        gp = QCursor.pos()
+        geo = self.frameGeometry()
+        inside = geo.adjusted(-6, -6, 6, 6).contains(gp)
+        if self._edge_collapsed:
+            if inside:
+                self.expand_from_edge(animate=True)
+        else:
+            if inside:
+                self._edge_leave_since = 0.0
+            else:
+                import time as _time
+                now = _time.monotonic()
+                if self._edge_leave_since <= 0.0:
+                    self._edge_leave_since = now
+                elif (now - self._edge_leave_since) >= 0.45:
+                    self.collapse_to_edge(animate=True)
+
+    def _toggle_feature_menu(self, anchor_pos: QPoint | None = None) -> None:
         from PyQt6.QtWidgets import QMenu
         from PyQt6.QtGui import QAction
 
@@ -828,14 +1084,110 @@ class FloatingWorldClock(QWidget):
             menu.addAction(act)
 
         menu.addSeparator()
+
+        # ── 面板外观与防遮挡（黄金三件套） ──
+        op_box = QWidget(menu)
+        op_lay = QVBoxLayout(op_box)
+        op_lay.setContentsMargins(12, 6, 12, 6)
+        op_lay.setSpacing(6)
+
+        op_top = QHBoxLayout()
+        op_title = QLabel("🎨 背景透明度")
+        op_title.setStyleSheet("color: #e2e8f0; font-size: 12px; font-weight: 700; background: transparent;")
+        op_val = QLabel("0% 无底" if self._bg_opacity == 0 else f"{self._bg_opacity}%")
+        op_val.setStyleSheet("color: #38bdf8; font-size: 12px; font-weight: 800; background: transparent;")
+        op_top.addWidget(op_title)
+        op_top.addStretch()
+        op_top.addWidget(op_val)
+        op_lay.addLayout(op_top)
+
+        op_slider = QSlider(Qt.Orientation.Horizontal, op_box)
+        op_slider.setRange(0, 100)
+        op_slider.setValue(self._bg_opacity)
+        op_slider.setFixedWidth(210)
+        op_slider.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        def _on_slider_val(v: int) -> None:
+            op_val.setText("0% 无底" if v == 0 else f"{v}%")
+            self.set_bg_opacity(v, save=True, show_hud=False)
+
+        op_slider.valueChanged.connect(_on_slider_val)
+        op_lay.addWidget(op_slider)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(4)
+        for p_val, p_lbl in ((0, "无底"), (35, "35%"), (65, "65%"), (100, "实底")):
+            p_btn = QPushButton(p_lbl, op_box)
+            p_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            p_btn.setStyleSheet(
+                "QPushButton { background: rgba(51, 65, 85, 180); color: #e2e8f0; "
+                "border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 5px; "
+                "padding: 2px 8px; font-size: 11px; font-weight: 700; }"
+                "QPushButton:hover { background: #0284c7; color: #ffffff; border-color: #38bdf8; }"
+            )
+            p_btn.clicked.connect(lambda _checked=False, pv=p_val: op_slider.setValue(pv))
+            preset_row.addWidget(p_btn)
+        op_lay.addLayout(preset_row)
+
+        op_tip = QLabel("提示：在时钟上按住 Alt + 滚轮也可随时微调")
+        op_tip.setStyleSheet("color: #64748b; font-size: 10px; background: transparent;")
+        op_lay.addWidget(op_tip)
+
+        op_act = QWidgetAction(menu)
+        op_act.setDefaultWidget(op_box)
+        menu.addAction(op_act)
+
+        pin_act = QAction("📌  始终置顶", menu)
+        pin_act.setCheckable(True)
+        pin_act.setChecked(self._always_on_top)
+        pin_act.triggered.connect(lambda checked=False: self.set_always_on_top(bool(checked)))
+        menu.addAction(pin_act)
+
+        edge_act = QAction("🧲  贴边自动隐藏", menu)
+        edge_act.setCheckable(True)
+        edge_act.setChecked(self._edge_auto_hide)
+        edge_act.triggered.connect(lambda checked=False: self.set_edge_auto_hide(bool(checked)))
+        menu.addAction(edge_act)
+
+        menu.addSeparator()
         settings_action = QAction("⚙️  设置", menu)
         settings_action.triggered.connect(
             lambda: self.host.show_settings() if self.host else None
         )
         menu.addAction(settings_action)
 
-        pos = self.feature_toggle_btn.mapToGlobal(QPoint(0, self.feature_toggle_btn.height() + 4))
+        pos = anchor_pos if isinstance(anchor_pos, QPoint) else self.feature_toggle_btn.mapToGlobal(
+            QPoint(0, self.feature_toggle_btn.height() + 4)
+        )
         menu.exec(pos)
+        if not self.frameGeometry().contains(QCursor.pos()):
+            self._set_menu_btn_visible(False)
+
+    def _set_menu_btn_visible(self, visible: bool) -> None:
+        if not hasattr(self, "feature_toggle_btn") or not hasattr(self, "_menu_btn_anim"):
+            return
+        visible = bool(visible)
+        if self._menu_btn_target_visible == visible and (
+            self.feature_toggle_btn.isVisible() == visible
+        ):
+            return
+        self._menu_btn_target_visible = visible
+        self._menu_btn_anim.stop()
+        if visible:
+            self.feature_toggle_btn.show()
+            self.feature_toggle_btn.raise_()
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            self._menu_btn_fx.setOpacity(1.0 if visible else 0.0)
+            if not visible:
+                self.feature_toggle_btn.hide()
+            return
+        self._menu_btn_anim.setStartValue(float(self._menu_btn_fx.opacity()))
+        self._menu_btn_anim.setEndValue(1.0 if visible else 0.0)
+        self._menu_btn_anim.start()
+
+    def _on_menu_btn_anim_finished(self) -> None:
+        if not self._menu_btn_target_visible and hasattr(self, "feature_toggle_btn"):
+            self.feature_toggle_btn.hide()
 
     def _ensure_bookmarks_panel(self):
         from bookmarks_ui import BookmarksFloatingPanel
@@ -2038,10 +2390,42 @@ class FloatingWorldClock(QWidget):
             self.setCursor(self._cursor_for_edges(left, right, top, bottom))
 
     def mouseReleaseEvent(self, event: QMouseEvent):
+        was_dragging = self._drag_pos is not None
         self._drag_pos = None
         self._resize_dir = None
         self.setCursor(Qt.CursorShape.ArrowCursor)
+        if was_dragging and self._edge_auto_hide:
+            self._detect_and_snap_edge()
         event.accept()
+
+    def wheelEvent(self, event):
+        if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+            # In Qt6 on Windows, holding Alt converts vertical mouse wheel into
+            # horizontal angleDelta().x() instead of angleDelta().y().
+            ad = event.angleDelta()
+            delta = ad.y() if ad.y() != 0 else ad.x()
+            if delta == 0:
+                pd = event.pixelDelta()
+                delta = pd.y() if pd.y() != 0 else pd.x()
+            if delta != 0:
+                step = 5 if delta > 0 else -5
+                self.set_bg_opacity(self._bg_opacity + step, save=True, show_hud=True)
+                event.accept()
+                return
+        super().wheelEvent(event)
+
+    def contextMenuEvent(self, event):
+        self._toggle_feature_menu(anchor_pos=event.globalPos())
+        event.accept()
+
+    def enterEvent(self, event):
+        self._set_menu_btn_visible(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        if QApplication.activePopupWidget() is None:
+            self._set_menu_btn_visible(False)
+        super().leaveEvent(event)
 
 
 class AlarmRingingDialog(QDialog):
