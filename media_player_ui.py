@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import os
 import hashlib
 import random
@@ -23,7 +25,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtGui import (
     QKeyEvent, QAction, QIcon, QPixmap, QPainter, QPen, QColor,
-    QPainterPath, QFont
+    QPainterPath, QFont, QTextLayout
 )
 import yt_dlp
 from skin import get_app_version, make_version_badge
@@ -191,14 +193,168 @@ def clear_media_cache(cache_dir: Path | None = None) -> int:
 
 # ─── Custom Playlist Delegate & Widget ─────────────────────────────────────
 
+def _wrap_two_lines(text: str, font: QFont, max_width: int) -> list[str]:
+    """Split text into at most 2 crisp lines for max_width, eliding line 2 with '...'."""
+    clean = " ".join(str(text or "").split())
+    if not clean or max_width <= 12:
+        return [clean] if clean else []
+    layout = QTextLayout(clean, font)
+    layout.beginLayout()
+    line1 = layout.createLine()
+    if not line1.isValid():
+        layout.endLayout()
+        return [clean]
+    line1.setLineWidth(float(max_width))
+    start2 = line1.textStart() + line1.textLength()
+    first = clean[line1.textStart():start2].strip()
+    layout.endLayout()
+    rest = clean[start2:].strip()
+    if not rest:
+        return [first]
+    fm = QFont(font)
+    from PyQt6.QtGui import QFontMetrics
+    second = QFontMetrics(fm).elidedText(rest, Qt.TextElideMode.ElideRight, max_width)
+    return [first, second]
+
+
+def _is_allowed_thumbnail_url(url: str) -> bool:
+    try:
+        from urllib.parse import urlparse
+        parsed = urlparse(str(url or "").strip())
+        if parsed.scheme != "https":
+            return False
+        host = (parsed.hostname or "").lower()
+        return (
+            host == "i.ytimg.com"
+            or host == "img.youtube.com"
+            or host.endswith(".ytimg.com")
+            or host.endswith(".ggpht.com")
+        )
+    except Exception:
+        return False
+
+
+class _AllowedThumbRedirectHandler(object):
+    """Factory creating an HTTPRedirectHandler that blocks redirects to non-YouTube hosts."""
+
+    @staticmethod
+    def build():
+        import urllib.request
+
+        class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                if not _is_allowed_thumbnail_url(newurl):
+                    raise ValueError(f"Blocked thumbnail redirect to untrusted URL: {newurl}")
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        return _SafeRedirect()
+
+
+class ThumbnailLoader(QObject):
+    """Thread-safe async downloader for YouTube video thumbnails."""
+
+    thumbnail_ready = pyqtSignal(str, bytes)
+
+    def __init__(self, parent=None, max_workers: int = 4):
+        super().__init__(parent)
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="yt-thumb")
+        self._lock = threading.Lock()
+        self._inflight: set[str] = set()
+        self._closed = False
+
+    def fetch(self, url: str) -> None:
+        if self._closed or not _is_allowed_thumbnail_url(url):
+            return
+        with self._lock:
+            if url in self._inflight:
+                return
+            self._inflight.add(url)
+
+        def _download():
+            try:
+                if self._closed:
+                    return
+                import urllib.request
+                proxy = None
+                try:
+                    import yt_feed_monitor
+                    proxy = yt_feed_monitor.detect_local_proxy()
+                except Exception:
+                    pass
+                handlers = [_AllowedThumbRedirectHandler.build()]
+                if proxy:
+                    handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+                opener = urllib.request.build_opener(*handlers)
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+                )
+                with opener.open(req, timeout=8) as resp:
+                    raw = resp.read(512 * 1024 + 1)
+                if not self._closed and raw and len(raw) <= 512 * 1024:
+                    self.thumbnail_ready.emit(url, raw)
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._inflight.discard(url)
+
+        try:
+            self._executor.submit(_download)
+        except RuntimeError:
+            with self._lock:
+                self._inflight.discard(url)
+
+    def shutdown(self) -> None:
+        self._closed = True
+        try:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+
 class PlaylistItemDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
-        s = super().sizeHint(option, index)
-        return QSize(max(s.width(), 220), max(s.height(), 40))
+        is_placeholder = bool(index.data(Qt.ItemDataRole.UserRole + 6))
+        if is_placeholder:
+            return QSize(max(option.rect.width(), 240), 120)
+        is_search_card = bool(index.data(Qt.ItemDataRole.UserRole + 4))
+        if is_search_card:
+            return QSize(max(option.rect.width(), 240), 76)
+        text = index.data(Qt.ItemDataRole.DisplayRole) or ""
+        avail_w = max(140, (option.rect.width() if option.rect.width() > 60 else 250) - 48)
+        bounds = option.fontMetrics.boundingRect(
+            QRect(0, 0, avail_w, 200),
+            Qt.TextFlag.TextWordWrap,
+            text,
+        )
+        return QSize(max(option.rect.width(), 220), max(42, bounds.height() + 14))
 
     def paint(self, painter, option, index):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+
+        is_placeholder = bool(index.data(Qt.ItemDataRole.UserRole + 6))
+        if is_placeholder:
+            text = index.data(Qt.ItemDataRole.DisplayRole) or ""
+            painter.setPen(QColor("#94a3b8"))
+            f = painter.font()
+            f.setPointSize(9)
+            painter.setFont(f)
+            text_rect = QRect(
+                option.rect.left() + 10,
+                option.rect.top() + 6,
+                max(20, option.rect.width() - 20),
+                option.rect.height() - 12,
+            )
+            painter.drawText(
+                text_rect,
+                Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignCenter,
+                text,
+            )
+            painter.restore()
+            return
 
         # Background state
         if option.state & QStyle.StateFlag.State_Selected:
@@ -211,12 +367,131 @@ class PlaylistItemDelegate(QStyledItemDelegate):
         text = index.data(Qt.ItemDataRole.DisplayRole) or ""
         is_fav = bool(index.data(Qt.ItemDataRole.UserRole + 1))
         is_current = bool(index.data(Qt.ItemDataRole.UserRole + 2))
+        subtitle = str(index.data(Qt.ItemDataRole.UserRole + 3) or "")
+        is_search_card = bool(index.data(Qt.ItemDataRole.UserRole + 4))
+        in_playlist = bool(index.data(Qt.ItemDataRole.UserRole + 5))
 
-        text_rect = QRect(
+        if is_search_card:
+            # ── YouTube-style Search Card: 16:9 Rounded Thumbnail + 2-Line Title + Channel + Vertical Actions ──
+            thumb_rect = QRect(option.rect.left() + 6, option.rect.top() + 13, 88, 50)
+            clip_path = QPainterPath()
+            clip_path.addRoundedRect(QRectF(thumb_rect), 6.0, 6.0)
+
+            painter.save()
+            painter.setClipPath(clip_path)
+            thumb_pm = index.data(Qt.ItemDataRole.UserRole + 7)
+            if isinstance(thumb_pm, QPixmap) and not thumb_pm.isNull():
+                scaled = thumb_pm.scaled(
+                    thumb_rect.size(),
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                sx = max(0, (scaled.width() - thumb_rect.width()) // 2)
+                sy = max(0, (scaled.height() - thumb_rect.height()) // 2)
+                painter.drawPixmap(thumb_rect, scaled, QRect(sx, sy, thumb_rect.width(), thumb_rect.height()))
+            else:
+                painter.fillRect(thumb_rect, QColor("#1e293b"))
+                # Subtle centered play triangle placeholder
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#475569"))
+                cx, cy = thumb_rect.center().x(), thumb_rect.center().y()
+                tri = QPainterPath()
+                tri.moveTo(cx - 5, cy - 7)
+                tri.lineTo(cx + 8, cy)
+                tri.lineTo(cx - 5, cy + 7)
+                tri.closeSubpath()
+                painter.drawPath(tri)
+
+            # Duration / Live pill badge in bottom-right of thumbnail
+            dur_text = str(index.data(Qt.ItemDataRole.UserRole + 8) or "")
+            if dur_text:
+                df = painter.font()
+                df.setPointSize(7)
+                df.setBold(True)
+                painter.setFont(df)
+                dw = painter.fontMetrics().horizontalAdvance(dur_text) + 8
+                dh = 14
+                badge_rect = QRect(thumb_rect.right() - dw - 2, thumb_rect.bottom() - dh - 2, dw, dh)
+                badge_bg = QColor("#dc2626") if dur_text == "直播" else QColor(0, 0, 0, 205)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(badge_bg)
+                painter.drawRoundedRect(QRectF(badge_rect), 3.0, 3.0)
+                painter.setPen(QColor("#ffffff"))
+                painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, dur_text)
+            painter.restore()
+
+            # Subtle border around thumbnail
+            painter.setPen(QPen(QColor(255, 255, 255, 24), 1.0))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(clip_path)
+
+            # Title (exact 2-line wrap + elide, zero clipping!)
+            text_left = thumb_rect.right() + 8
+            text_w = max(36, option.rect.right() - 32 - text_left)
+            tf = QFont(option.font)
+            tf.setPointSize(9)
+            tf.setBold(is_current)
+            painter.setFont(tf)
+            if is_current:
+                painter.setPen(QColor("#38bdf8"))
+            elif option.state & QStyle.StateFlag.State_Selected:
+                painter.setPen(QColor("#ffffff"))
+            else:
+                painter.setPen(QColor("#f1f5f9"))
+
+            lines = _wrap_two_lines(text, tf, text_w)
+            line_h = max(16, painter.fontMetrics().height() + 1)
+            y_cursor = option.rect.top() + (12 if len(lines) == 1 else 8)
+            for ln in lines[:2]:
+                painter.drawText(
+                    QRect(text_left, y_cursor, text_w, line_h),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    ln,
+                )
+                y_cursor += line_h
+
+            # Channel subtitle below title
+            if subtitle:
+                sf = QFont(option.font)
+                sf.setPointSize(8)
+                sf.setBold(False)
+                painter.setFont(sf)
+                painter.setPen(QColor("#94a3b8"))
+                sub_rect = QRect(text_left, option.rect.bottom() - 22, text_w, 16)
+                elided_sub = painter.fontMetrics().elidedText(
+                    subtitle, Qt.TextElideMode.ElideRight, text_w
+                )
+                painter.drawText(sub_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_sub)
+
+            # Vertical right action column: Top = ★/☆, Bottom = +/✓
+            star_rect = QRect(option.rect.right() - 28, option.rect.top() + 9, 24, 24)
+            f_star = QFont(option.font)
+            f_star.setPointSize(12)
+            f_star.setBold(False)
+            painter.setFont(f_star)
+            painter.setPen(QColor("#fbbf24") if is_fav else QColor("#64748b"))
+            painter.drawText(star_rect, Qt.AlignmentFlag.AlignCenter, "★" if is_fav else "☆")
+
+            add_rect = QRect(option.rect.right() - 28, option.rect.top() + 41, 24, 24)
+            f_add = QFont(option.font)
+            f_add.setPointSize(12)
+            f_add.setBold(True)
+            painter.setFont(f_add)
+            painter.setPen(QColor("#34d399") if in_playlist else QColor("#38bdf8"))
+            painter.drawText(add_rect, Qt.AlignmentFlag.AlignCenter, "✓" if in_playlist else "+")
+
+            # Subtle bottom divider
+            painter.setPen(QPen(QColor(255, 255, 255, 16), 1.0))
+            painter.drawLine(option.rect.left() + 8, option.rect.bottom(), option.rect.right() - 8, option.rect.bottom())
+            painter.restore()
+            return
+
+        # ── Standard Playlist / Favorites Item ──
+        title_rect = QRect(
             option.rect.left() + 8,
             option.rect.top() + 4,
             max(20, option.rect.width() - 42),
-            option.rect.height() - 8
+            option.rect.height() - 8,
         )
         if is_current:
             painter.setPen(QColor("#38bdf8"))
@@ -228,7 +503,7 @@ class PlaylistItemDelegate(QStyledItemDelegate):
         else:
             painter.setPen(QColor("#e2e8f0"))
 
-        painter.drawText(text_rect, Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignVCenter, text)
+        painter.drawText(title_rect, Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignVCenter, text)
 
         # Star
         star_rect = QRect(
@@ -237,6 +512,7 @@ class PlaylistItemDelegate(QStyledItemDelegate):
             24, 24
         )
         f = painter.font()
+        f.setBold(False)
         f.setPointSize(13)
         painter.setFont(f)
         if is_fav:
@@ -251,14 +527,23 @@ class PlaylistItemDelegate(QStyledItemDelegate):
 
 class PlayListWidget(QListWidget):
     star_clicked = pyqtSignal(int)
+    add_clicked = pyqtSignal(int)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.position().toPoint()
             item = self.itemAt(pos)
-            if item:
+            if item and not bool(item.data(Qt.ItemDataRole.UserRole + 6)):
                 rect = self.visualItemRect(item)
-                if pos.x() >= rect.right() - 34:
+                if bool(item.data(Qt.ItemDataRole.UserRole + 4)):
+                    # Search card: vertical action column on the right (top = star, bottom = +)
+                    if pos.x() >= rect.right() - 32:
+                        if pos.y() < rect.center().y():
+                            self.star_clicked.emit(self.row(item))
+                        else:
+                            self.add_clicked.emit(self.row(item))
+                        return
+                elif pos.x() >= rect.right() - 32:
                     self.star_clicked.emit(self.row(item))
                     return
         super().mousePressEvent(event)
@@ -524,6 +809,46 @@ def _find_node_path() -> str | None:
     return None
 
 
+def _fetch_youtube_oembed_title(video_id: str, proxy: str | None = None, timeout: float = 8.0) -> str:
+    """Fetch a YouTube video's title via official oEmbed API (fast, no cookies, no bot-check)."""
+    clean_id = str(video_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", clean_id):
+        return ""
+    try:
+        import json
+        import urllib.parse
+        import urllib.request
+
+        watch_url = f"https://www.youtube.com/watch?v={clean_id}"
+        oembed_url = (
+            "https://www.youtube.com/oembed?url="
+            + urllib.parse.quote(watch_url, safe="")
+            + "&format=json"
+        )
+        handlers = []
+        if proxy:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        opener = urllib.request.build_opener(*handlers)
+        req = urllib.request.Request(
+            oembed_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+        )
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(128 * 1024)
+            payload = json.loads(raw.decode("utf-8", errors="replace"))
+        title = str(payload.get("title") or "").strip()
+        return title[:MAX_TITLE_LENGTH]
+    except Exception:
+        return ""
+
+
+def _is_youtube_playlist_url(url: str) -> bool:
+    low = str(url or "").lower()
+    if not any(h in low for h in ("youtube.com", "youtu.be")):
+        return False
+    return ("list=" in low and "/watch" not in low) or ("list=pl" in low) or ("/playlist" in low)
+
+
 class YtDlpWorker(QObject):
     item_extracted = pyqtSignal(str, str)
     finished = pyqtSignal()
@@ -545,15 +870,26 @@ class YtDlpWorker(QObject):
 
         def _run():
             emitted = 0
+            last_error = ""
             try:
+                proxy = None
+                try:
+                    import yt_feed_monitor
+                    proxy = yt_feed_monitor.detect_local_proxy()
+                except Exception:
+                    pass
+
                 ydl_opts = {
-                    'format': 'best',
                     'quiet': True,
                     'no_warnings': True,
-                    'extract_flat': True,
+                    'extract_flat': 'in_playlist',
+                    'skip_download': True,
                     'playlistend': max_items,
                     'socket_timeout': 15,
+                    'ignoreerrors': True,
                 }
+                if proxy:
+                    ydl_opts['proxy'] = proxy
                 node_path = _find_node_path()
                 if node_path:
                     ydl_opts['js_runtimes'] = {'node': {'path': node_path}}
@@ -565,7 +901,9 @@ class YtDlpWorker(QObject):
                         ydl_opts['cookiefile'] = str(cfile)
                 except Exception:
                     pass
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+
+                ydl = None
+                try:
                     for url in urls:
                         if cancel_event.is_set() or emitted >= max_items:
                             break
@@ -573,40 +911,261 @@ class YtDlpWorker(QObject):
                         if not url:
                             continue
 
-                        if not url.startswith("http"):
+                        if not url.startswith(("http://", "https://")):
                             self.item_extracted.emit(os.path.basename(url), url)
                             emitted += 1
                             continue
 
-                        info = ydl.extract_info(url, download=False)
-                        if 'entries' in info:
-                            for entry in info['entries']:
-                                if cancel_event.is_set() or emitted >= max_items:
-                                    break
-                                if entry:
-                                    entry_url = entry.get('url') or entry.get('webpage_url')
-                                    title = entry.get('title', 'Unknown Title')
-                                    entry_url = str(entry_url or "")
-                                    if entry_url and len(entry_url) <= MAX_URL_LENGTH:
-                                        self.item_extracted.emit(
-                                            str(title)[:MAX_TITLE_LENGTH],
-                                            entry_url,
-                                        )
-                                        emitted += 1
-                        else:
-                            title = info.get('title', 'Unknown Title')
+                        # Fast, bot-check-free path for single YouTube videos via official oEmbed API
+                        yt_id = extract_youtube_video_id(url)
+                        if yt_id and not _is_youtube_playlist_url(url):
+                            canonical_url = f"https://www.youtube.com/watch?v={yt_id}"
+                            title = _fetch_youtube_oembed_title(yt_id, proxy=proxy)
+                            if cancel_event.is_set():
+                                break
+                            if title:
+                                self.item_extracted.emit(title, canonical_url)
+                                emitted += 1
+                                continue
+                            # oEmbed unavailable (e.g. embed-disabled/private): try yt-dlp, else keep fallback title
+                            try:
+                                if ydl is None:
+                                    ydl = yt_dlp.YoutubeDL(ydl_opts)
+                                info = ydl.extract_info(canonical_url, download=False)
+                                yt_title = str((info or {}).get("title") or "").strip() if isinstance(info, dict) else ""
+                            except Exception:
+                                yt_title = ""
+                            if cancel_event.is_set():
+                                break
                             self.item_extracted.emit(
-                                str(title)[:MAX_TITLE_LENGTH], url
+                                (yt_title or f"YouTube 视频 ({yt_id})")[:MAX_TITLE_LENGTH],
+                                canonical_url,
                             )
                             emitted += 1
+                            continue
+
+                        # Playlists or non-YouTube URLs via yt-dlp
+                        try:
+                            if ydl is None:
+                                ydl = yt_dlp.YoutubeDL(ydl_opts)
+                            info = ydl.extract_info(url, download=False)
+                        except Exception as item_err:
+                            # If a watch+list URL failed bot-check, still rescue the single video via oEmbed
+                            if yt_id:
+                                canonical_url = f"https://www.youtube.com/watch?v={yt_id}"
+                                fallback_title = _fetch_youtube_oembed_title(yt_id, proxy=proxy) or f"YouTube 视频 ({yt_id})"
+                                if not cancel_event.is_set():
+                                    self.item_extracted.emit(fallback_title[:MAX_TITLE_LENGTH], canonical_url)
+                                    emitted += 1
+                                continue
+                            last_error = str(item_err)
+                            continue
+
+                        if not isinstance(info, dict):
+                            if yt_id:
+                                canonical_url = f"https://www.youtube.com/watch?v={yt_id}"
+                                fallback_title = _fetch_youtube_oembed_title(yt_id, proxy=proxy) or f"YouTube 视频 ({yt_id})"
+                                if not cancel_event.is_set():
+                                    self.item_extracted.emit(fallback_title[:MAX_TITLE_LENGTH], canonical_url)
+                                    emitted += 1
+                            continue
+
+                        if 'entries' in info:
+                            for entry in info['entries'] or []:
+                                if cancel_event.is_set() or emitted >= max_items:
+                                    break
+                                if not isinstance(entry, dict):
+                                    continue
+                                raw_entry_url = str(entry.get('url') or entry.get('webpage_url') or "").strip()
+                                entry_id = str(entry.get('id') or "").strip()
+                                if re.fullmatch(r"[A-Za-z0-9_-]{11}", entry_id) and (
+                                    not raw_entry_url or not raw_entry_url.startswith(("http://", "https://"))
+                                ):
+                                    entry_url = f"https://www.youtube.com/watch?v={entry_id}"
+                                else:
+                                    entry_url = raw_entry_url
+                                title = str(entry.get('title') or 'Unknown Title').strip()
+                                if title in ("[Deleted video]", "[Private video]"):
+                                    continue
+                                if entry_url and len(entry_url) <= MAX_URL_LENGTH:
+                                    self.item_extracted.emit(
+                                        title[:MAX_TITLE_LENGTH],
+                                        entry_url,
+                                    )
+                                    emitted += 1
+                        else:
+                            title = str(info.get('title') or 'Unknown Title').strip()
+                            self.item_extracted.emit(
+                                title[:MAX_TITLE_LENGTH], url
+                            )
+                            emitted += 1
+                finally:
+                    if ydl is not None:
+                        try:
+                            ydl.close()
+                        except Exception:
+                            pass
+
                 if emitted >= max_items and not cancel_event.is_set():
-                    self.limit_reached.emit(f"Limit: {max_items} items")
-                if not cancel_event.is_set():
+                    self.limit_reached.emit(f"已达上限: {max_items} 项")
+                if emitted == 0 and last_error and not cancel_event.is_set():
+                    self.error.emit(last_error)
+                elif not cancel_event.is_set():
                     self.finished.emit()
             except Exception as e:
                 if not cancel_event.is_set():
                     self.error.emit(str(e))
         threading.Thread(target=_run, daemon=True).start()
+
+
+def _format_yt_duration(seconds) -> str:
+    try:
+        total = int(float(seconds))
+    except (TypeError, ValueError):
+        return ""
+    if total <= 0:
+        return ""
+    m, s = divmod(total, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+
+def _normalize_yt_search_entry(entry: dict) -> dict | None:
+    if not isinstance(entry, dict):
+        return None
+    title = str(entry.get("title") or "").strip()
+    if not title or title in ("[Deleted video]", "[Private video]"):
+        return None
+    raw_id = str(entry.get("id") or "").strip()
+    raw_url = str(entry.get("webpage_url") or entry.get("url") or "").strip()
+    video_id = ""
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", raw_id):
+        video_id = raw_id
+    elif raw_url:
+        video_id = extract_youtube_video_id(raw_url) or ""
+
+    if video_id:
+        url = f"https://www.youtube.com/watch?v={video_id}"
+    elif raw_url.startswith(("https://", "http://")):
+        url = raw_url
+    else:
+        return None
+
+    if len(url) > MAX_URL_LENGTH:
+        return None
+
+    channel = str(entry.get("channel") or entry.get("uploader") or "").strip()[:60]
+    if str(entry.get("live_status") or "").lower() == "is_live":
+        duration = "直播"
+    else:
+        duration = _format_yt_duration(entry.get("duration"))
+    thumb_url = f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg" if video_id else ""
+    if not thumb_url:
+        thumbs = entry.get("thumbnails")
+        if isinstance(thumbs, list):
+            for t in thumbs:
+                cand = str((t or {}).get("url") or "").strip() if isinstance(t, dict) else ""
+                if _is_allowed_thumbnail_url(cand):
+                    thumb_url = cand
+                    break
+    return {
+        "title": title[:MAX_TITLE_LENGTH],
+        "url": url,
+        "channel": channel,
+        "duration": duration,
+        "thumb_url": thumb_url,
+    }
+
+
+class YouTubeSearchWorker(QObject):
+    """Background worker that searches YouTube globally via yt-dlp without an API key."""
+
+    results_ready = pyqtSignal(int, str, list)
+    search_error = pyqtSignal(int, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._cancel_event = threading.Event()
+        self._req_id = 0
+
+    def cancel(self):
+        self._req_id += 1
+        self._cancel_event.set()
+
+    def search(self, query: str, max_results: int = 20) -> int:
+        clean_q = re.sub(r"[\x00-\x1f\x7f]+", " ", str(query or "")).strip()[:200]
+        self.cancel()
+        req_id = self._req_id
+        cancel_event = threading.Event()
+        self._cancel_event = cancel_event
+        limit = max(1, min(30, int(max_results)))
+
+        if not clean_q:
+            QTimer.singleShot(0, lambda r=req_id: self.results_ready.emit(r, "", []))
+            return req_id
+
+        def _run():
+            try:
+                ydl_opts = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "extract_flat": "in_playlist",
+                    "skip_download": True,
+                    "noplaylist": True,
+                    "ignoreerrors": True,
+                    "socket_timeout": 12,
+                }
+                try:
+                    import yt_feed_monitor
+                    proxy = yt_feed_monitor.detect_local_proxy()
+                    if proxy:
+                        ydl_opts["proxy"] = proxy
+                except Exception:
+                    pass
+                try:
+                    local_appdata = os.environ.get("LOCALAPPDATA", "")
+                    cfile = Path(local_appdata) / "ClockAlarm" / "cookies.txt"
+                    if cfile.is_file() and cfile.stat().st_size > 0:
+                        ydl_opts["cookiefile"] = str(cfile)
+                except Exception:
+                    pass
+
+                search_spec = f"ytsearch{limit}:{clean_q}"
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(search_spec, download=False)
+
+                if cancel_event.is_set():
+                    return
+
+                raw_entries = info.get("entries", []) if isinstance(info, dict) else []
+                results: list[dict] = []
+                seen_urls: set[str] = set()
+                for entry in raw_entries or []:
+                    if cancel_event.is_set():
+                        return
+                    norm = _normalize_yt_search_entry(entry)
+                    if not norm or norm["url"] in seen_urls:
+                        continue
+                    seen_urls.add(norm["url"])
+                    results.append(norm)
+                    if len(results) >= limit:
+                        break
+
+                if not cancel_event.is_set():
+                    self.results_ready.emit(req_id, clean_q, results)
+            except Exception as e:
+                if cancel_event.is_set():
+                    return
+                msg = str(e).strip()
+                low = msg.lower()
+                if any(k in low for k in ("timed out", "timeout", "connection", "proxy", "urlopen", "dns")):
+                    friendly = "连接 YouTube 超时，请检查网络或代理设置后重试"
+                else:
+                    friendly = msg[:120] if msg else "搜索失败，请稍后重试"
+                self.search_error.emit(req_id, friendly)
+
+        threading.Thread(target=_run, daemon=True).start()
+        return req_id
 
 
 def normalize_cookie_content(raw_text: str) -> str:
@@ -1854,14 +2413,14 @@ class MediaPlayerWindow(QWidget):
         top_row.addWidget(self.open_file_btn)
         qlayout.addLayout(top_row)
 
-        # Segmented Tabs: 📋 播放列表 vs ⭐ 我的最爱
+        # Segmented Tabs: 📋 列表 | ⭐ 最爱 | 🔍 搜全网
         tabs_row = QHBoxLayout()
         tabs_row.setSpacing(4)
 
         tab_btn_style = """
             QPushButton {
                 background: #1e293b; color: #94a3b8; border: 1px solid #334155;
-                border-radius: 6px; padding: 5px 6px; font-weight: 600; font-size: 11px;
+                border-radius: 6px; padding: 5px 4px; font-weight: 600; font-size: 11px;
             }
             QPushButton:checked {
                 background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0284c7, stop:1 #0369a1);
@@ -1871,21 +2430,32 @@ class MediaPlayerWindow(QWidget):
                 background: #334155; color: #f1f5f9;
             }
         """
-        self.tab_playlist_btn = QPushButton("📋 播放列表")
+        self.tab_playlist_btn = QPushButton("📋 列表")
         self.tab_playlist_btn.setCheckable(True)
         self.tab_playlist_btn.setChecked(True)
         self.tab_playlist_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tab_playlist_btn.setToolTip("查看与管理播放列表")
         self.tab_playlist_btn.setStyleSheet(tab_btn_style)
         self.tab_playlist_btn.clicked.connect(lambda: self._set_active_tab("playlist"))
         tabs_row.addWidget(self.tab_playlist_btn, stretch=1)
 
-        self.tab_favorites_btn = QPushButton("⭐ 我的最爱 (0)")
+        self.tab_favorites_btn = QPushButton("⭐ 最爱 (0)")
         self.tab_favorites_btn.setCheckable(True)
         self.tab_favorites_btn.setChecked(False)
         self.tab_favorites_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tab_favorites_btn.setToolTip("查看我的最爱收藏")
         self.tab_favorites_btn.setStyleSheet(tab_btn_style)
         self.tab_favorites_btn.clicked.connect(lambda: self._set_active_tab("favorites"))
         tabs_row.addWidget(self.tab_favorites_btn, stretch=1)
+
+        self.tab_search_btn = QPushButton("🔍 搜全网")
+        self.tab_search_btn.setCheckable(True)
+        self.tab_search_btn.setChecked(False)
+        self.tab_search_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.tab_search_btn.setToolTip("直接搜索 YouTube 全网视频并双击即播")
+        self.tab_search_btn.setStyleSheet(tab_btn_style)
+        self.tab_search_btn.clicked.connect(lambda: self._set_active_tab("search"))
+        tabs_row.addWidget(self.tab_search_btn, stretch=1)
 
         qlayout.addLayout(tabs_row)
 
@@ -1940,11 +2510,11 @@ class MediaPlayerWindow(QWidget):
         )
         self.set_play_mode(self.play_mode)
 
-        # Search Bar (Chinese Simp/Trad + English)
+        # Search Bar (Chinese Simp/Trad + English local filter, or YouTube global search)
         search_row = QHBoxLayout()
         search_row.setSpacing(4)
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("🔍 搜索歌曲 / 视频 (中英简繁)...")
+        self.search_input.setPlaceholderText("🔍 筛选列表 (中英简繁)...")
         self.search_input.setClearButtonEnabled(True)
         self.search_input.setStyleSheet("""
             QLineEdit {
@@ -1956,11 +2526,30 @@ class MediaPlayerWindow(QWidget):
             }
         """)
         self.search_input.textChanged.connect(self._on_search_text_changed)
+        self.search_input.returnPressed.connect(self._on_search_return_pressed)
         self.search_input.installEventFilter(self)
-        search_row.addWidget(self.search_input)
+        search_row.addWidget(self.search_input, stretch=1)
+
+        self.yt_search_btn = QPushButton("搜索")
+        self.yt_search_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.yt_search_btn.setFixedHeight(28)
+        self.yt_search_btn.setMinimumWidth(48)
+        self.yt_search_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.yt_search_btn.setToolTip("搜索 YouTube 全网视频 (快捷键: Enter)")
+        self.yt_search_btn.setStyleSheet("""
+            QPushButton {
+                background: #0284c7; color: #ffffff; border: 1px solid #38bdf8;
+                border-radius: 6px; padding: 0 10px; font-weight: 700; font-size: 11px;
+            }
+            QPushButton:hover { background: #0369a1; }
+            QPushButton:disabled { background: #1e293b; color: #64748b; border-color: #334155; }
+        """)
+        self.yt_search_btn.clicked.connect(lambda *a: self._run_youtube_search())
+        self.yt_search_btn.setVisible(False)
+        search_row.addWidget(self.yt_search_btn)
         qlayout.addLayout(search_row)
 
-        # Queue list (Horizontal scroll disabled, text wrapped, custom star delegate)
+        # Queue list (Horizontal scroll disabled, text wrapped, custom star/+ delegate)
         self.queue_list = PlayListWidget()
         self.queue_list.setItemDelegate(PlaylistItemDelegate(self.queue_list))
         self.queue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1968,6 +2557,7 @@ class MediaPlayerWindow(QWidget):
         self.queue_list.setWordWrap(True)
         self.queue_list.itemDoubleClicked.connect(self._on_queue_double_click)
         self.queue_list.star_clicked.connect(self._on_star_clicked)
+        self.queue_list.add_clicked.connect(self._on_add_search_item_clicked)
         self.queue_list.setCursor(Qt.CursorShape.PointingHandCursor)
         self.queue_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.queue_list.customContextMenuRequested.connect(self._queue_context_menu)
@@ -2028,10 +2618,23 @@ class MediaPlayerWindow(QWidget):
         self.stream_worker.media_status.connect(self._on_media_status)
         self.stream_worker.error.connect(self._on_stream_error)
 
+        self.yt_search_worker = YouTubeSearchWorker(self)
+        self.yt_search_worker.results_ready.connect(self._on_yt_search_results)
+        self.yt_search_worker.search_error.connect(self._on_yt_search_error)
+
+        self._thumb_cache: OrderedDict[str, QPixmap] = OrderedDict()
+        self.thumb_loader = ThumbnailLoader(self)
+        self.thumb_loader.thumbnail_ready.connect(self._on_thumbnail_ready)
+
         # Playback & collection state
         self.playlist = []
         self.favorites = []
         self.favorite_urls = set()
+        self.search_results: list[dict] = []
+        self._yt_search_req_id = 0
+        self._yt_searching = False
+        self._last_yt_search_query = ""
+        self._yt_search_status_hint = ""
         self.active_tab = "playlist"
         self.playback_source = "playlist"
         self.search_query = ""
@@ -2238,6 +2841,12 @@ class MediaPlayerWindow(QWidget):
         self.play_btn.setIcon(self._pause_icon if playing else self._play_icon)
         if yt_state == 1:
             pool = self._get_active_playback_list()
+            if yt_title and 0 <= self.current_index < len(pool):
+                cur_t, cur_u = pool[self.current_index]
+                if cur_t.startswith("YouTube 视频 (") and self.playback_source == "playlist":
+                    self.playlist[self.current_index] = (yt_title[:MAX_TITLE_LENGTH], cur_u)
+                    self._persist_playlist()
+                    self._populate_list_view()
             title = yt_title or (pool[self.current_index][0] if 0 <= self.current_index < len(pool) else "")
             self.status_label.setText(f"⚡ 官方API · {title[:45]}" if title else "⚡ 官方API 播放中")
         elif yt_state == 2:
@@ -2649,26 +3258,177 @@ class MediaPlayerWindow(QWidget):
                 pass
 
     def _set_active_tab(self, tab_name: str):
+        prev_tab = getattr(self, "active_tab", "playlist")
         self.active_tab = tab_name
-        if self.current_index == -1:
+        if self.current_index == -1 and tab_name in ("playlist", "favorites"):
             self.playback_source = tab_name
+        elif self.current_index == -1 and tab_name == "search" and self.search_results:
+            self.playback_source = "search"
+
         self.tab_playlist_btn.setChecked(tab_name == "playlist")
         self.tab_favorites_btn.setChecked(tab_name == "favorites")
+        if hasattr(self, "tab_search_btn"):
+            self.tab_search_btn.setChecked(tab_name == "search")
+        if hasattr(self, "yt_search_btn"):
+            self.yt_search_btn.setVisible(tab_name == "search")
+
+        if tab_name == "search":
+            self.search_input.setPlaceholderText("🔍 输入关键词搜 YouTube，按回车...")
+            self.search_input.setFocus()
+            pending_q = self.search_input.text().strip()
+            if pending_q and pending_q != self._last_yt_search_query and not self._yt_searching:
+                self._run_youtube_search(pending_q)
+                return
+        else:
+            self.search_input.setPlaceholderText("🔍 筛选列表 (中英简繁)...")
+            if prev_tab == "search" and self.search_input.text():
+                self.search_input.blockSignals(True)
+                self.search_input.clear()
+                self.search_input.blockSignals(False)
+                self.search_query = ""
+
         self._populate_list_view()
 
     def _on_search_text_changed(self, text: str):
         self.search_query = text
+        if self.active_tab == "search":
+            return
         self._populate_list_view()
+
+    def _on_search_return_pressed(self):
+        query = self.search_input.text().strip()
+        if not query:
+            return
+        if self.active_tab == "search":
+            self._run_youtube_search(query)
+        elif self.queue_list.count() == 0:
+            # No local matches: seamlessly promote the keyword to YouTube global search
+            self._set_active_tab("search")
+
+    def _run_youtube_search(self, query: str | None = None):
+        q = (self.search_input.text() if query is None else query).strip()
+        if not q:
+            self._yt_search_status_hint = "请输入关键词后按回车，直接搜索 YouTube 全网视频"
+            self._populate_list_view()
+            return
+        media_cfg = self.state.get("media") if isinstance(self.state, dict) else {}
+        if isinstance(media_cfg, dict) and not bool(media_cfg.get("allow_online", True)):
+            self._yt_search_status_hint = "⚠️ 当前设置已禁用在线功能，无法搜索 YouTube"
+            self.status_label.setText("在线搜索已禁用")
+            self._populate_list_view()
+            return
+        if self.active_tab != "search":
+            self.active_tab = "search"
+            self.tab_playlist_btn.setChecked(False)
+            self.tab_favorites_btn.setChecked(False)
+            self.tab_search_btn.setChecked(True)
+            self.yt_search_btn.setVisible(True)
+            self.search_input.setPlaceholderText("🔍 输入关键词搜 YouTube，按回车...")
+
+        self._yt_searching = True
+        self._last_yt_search_query = q
+        self._yt_search_status_hint = f"⏳ 正在搜索 YouTube「{q[:30]}」..."
+        if hasattr(self, "yt_search_btn"):
+            self.yt_search_btn.setEnabled(False)
+            self.yt_search_btn.setText("搜索中")
+        self.status_label.setText(f"🔍 正在搜索 YouTube: {q[:28]}...")
+        self._yt_search_req_id = self.yt_search_worker.search(q, max_results=20)
+        self._populate_list_view()
+
+    def _on_thumbnail_ready(self, thumb_url: str, raw_bytes: bytes):
+        pm = QPixmap()
+        if not raw_bytes or not pm.loadFromData(raw_bytes) or pm.isNull():
+            return
+        self._thumb_cache[thumb_url] = pm
+        self._thumb_cache.move_to_end(thumb_url)
+        while len(self._thumb_cache) > 120:
+            self._thumb_cache.popitem(last=False)
+        if self.active_tab != "search":
+            return
+        updated = False
+        for i in range(self.queue_list.count()):
+            item = self.queue_list.item(i)
+            if item and item.data(Qt.ItemDataRole.UserRole + 9) == thumb_url:
+                item.setData(Qt.ItemDataRole.UserRole + 7, pm)
+                updated = True
+        if updated:
+            self.queue_list.viewport().update()
+
+    def _on_yt_search_results(self, req_id: int, query: str, results: list):
+        if req_id != self._yt_search_req_id:
+            return
+        self._yt_searching = False
+        if hasattr(self, "yt_search_btn"):
+            self.yt_search_btn.setEnabled(True)
+            self.yt_search_btn.setText("搜索")
+        self.search_results = list(results or [])
+        if self.playback_source == "search":
+            self.current_index = -1
+        if self.search_results:
+            self._yt_search_status_hint = ""
+            self.status_label.setText(f"🔍 找到 {len(self.search_results)} 条 YouTube 结果（双击即播）")
+        else:
+            self._yt_search_status_hint = f"未找到与「{query[:30]}」相关的 YouTube 视频\n换个关键词试试吧"
+            self.status_label.setText(f"未找到「{query[:20]}」相关视频")
+        self._populate_list_view()
+
+    def _on_yt_search_error(self, req_id: int, error_msg: str):
+        if req_id != self._yt_search_req_id:
+            return
+        self._yt_searching = False
+        if hasattr(self, "yt_search_btn"):
+            self.yt_search_btn.setEnabled(True)
+            self.yt_search_btn.setText("搜索")
+        self._yt_search_status_hint = f"⚠️ 搜索失败\n{error_msg}"
+        self.status_label.setText(f"搜索失败: {error_msg[:45]}")
+        self._populate_list_view()
+
+    def _add_search_item_to_playlist(self, orig_idx: int) -> bool:
+        if orig_idx < 0 or orig_idx >= len(self.search_results):
+            return False
+        entry = self.search_results[orig_idx]
+        title = str(entry.get("title") or "Unknown")[:MAX_TITLE_LENGTH]
+        url = str(entry.get("url") or "")
+        if not url:
+            return False
+        if any(u == url for _, u in self.playlist):
+            self.status_label.setText(f"已在播放列表中: {title[:22]}")
+            return False
+        if len(self.playlist) >= MAX_QUEUE_ITEMS:
+            self.status_label.setText(f"播放列表已满 (上限 {MAX_QUEUE_ITEMS})")
+            return False
+        self.playlist.append((title, url))
+        self._persist_playlist()
+        self.status_label.setText(f"➕ 已加入播放列表: {title[:22]}")
+        self._populate_list_view()
+        return True
+
+    def _on_add_search_item_clicked(self, row: int):
+        if self.active_tab != "search":
+            return
+        item = self.queue_list.item(row)
+        if not item:
+            return
+        orig_idx = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(orig_idx, int):
+            self._add_search_item_to_playlist(orig_idx)
+
+    def _get_pool_for_tab(self, tab_name: str) -> list[tuple[str, str]]:
+        if tab_name == "favorites":
+            return self.favorites
+        if tab_name == "search":
+            return [(e["title"], e["url"]) for e in self.search_results]
+        return self.playlist
 
     def is_favorite(self, url: str) -> bool:
         return url in self.favorite_urls
 
     def _on_star_clicked(self, row: int):
         item = self.queue_list.item(row)
-        if not item:
+        if not item or bool(item.data(Qt.ItemDataRole.UserRole + 6)):
             return
         orig_idx = item.data(Qt.ItemDataRole.UserRole)
-        pool = self.favorites if self.active_tab == "favorites" else self.playlist
+        pool = self._get_pool_for_tab(self.active_tab)
         if orig_idx is None or orig_idx < 0 or orig_idx >= len(pool):
             return
         title, url = pool[orig_idx]
@@ -2689,17 +3449,74 @@ class MediaPlayerWindow(QWidget):
         self._populate_list_view()
 
     def _get_active_playback_list(self) -> list[tuple[str, str]]:
-        if self.playback_source == "favorites":
-            return self.favorites
-        return self.playlist
+        return self._get_pool_for_tab(self.playback_source)
 
     def _populate_list_view(self):
         self.queue_list.clear()
 
         # Update tab counts
         fav_count = len(self.favorites)
-        self.tab_favorites_btn.setText(f"⭐ 我的最爱 ({fav_count})")
-        self.tab_playlist_btn.setText("📋 播放列表")
+        self.tab_favorites_btn.setText(f"⭐ 最爱 ({fav_count})")
+        self.tab_playlist_btn.setText("📋 列表")
+
+        if self.active_tab == "search":
+            if self._yt_searching:
+                ph = QListWidgetItem(self._yt_search_status_hint or "⏳ 正在搜索 YouTube...")
+                ph.setFlags(Qt.ItemFlag.NoItemFlags)
+                ph.setData(Qt.ItemDataRole.UserRole + 6, True)
+                self.queue_list.addItem(ph)
+                return
+            if not self.search_results:
+                hint = self._yt_search_status_hint or (
+                    "输入关键词并按回车\n直接搜索 YouTube 全网视频\n\n"
+                    "• 双击搜索结果立即播放\n"
+                    "• 点 + 一键加入播放列表\n"
+                    "• 点 ☆ 一键收藏到我的最爱"
+                )
+                ph = QListWidgetItem(hint)
+                ph.setFlags(Qt.ItemFlag.NoItemFlags)
+                ph.setData(Qt.ItemDataRole.UserRole + 6, True)
+                self.queue_list.addItem(ph)
+                return
+
+            playlist_urls = {u for _, u in self.playlist}
+            for orig_idx, entry in enumerate(self.search_results):
+                title = entry["title"]
+                url = entry["url"]
+                channel = entry.get("channel", "")
+                duration = entry.get("duration", "")
+                thumb_url = str(entry.get("thumb_url") or "")
+                parts = [p for p in (channel, duration) if p]
+                tip_sub = " · ".join(parts)
+
+                item = QListWidgetItem(title)
+                item.setData(Qt.ItemDataRole.UserRole, orig_idx)
+                is_fav = url in self.favorite_urls
+                item.setData(Qt.ItemDataRole.UserRole + 1, is_fav)
+                is_curr = (self.playback_source == "search" and self.current_index == orig_idx)
+                item.setData(Qt.ItemDataRole.UserRole + 2, is_curr)
+                item.setData(Qt.ItemDataRole.UserRole + 3, channel)
+                item.setData(Qt.ItemDataRole.UserRole + 4, True)
+                in_pl = url in playlist_urls
+                item.setData(Qt.ItemDataRole.UserRole + 5, in_pl)
+                item.setData(Qt.ItemDataRole.UserRole + 8, duration)
+                item.setData(Qt.ItemDataRole.UserRole + 9, thumb_url)
+                if thumb_url:
+                    cached_pm = self._thumb_cache.get(thumb_url)
+                    if cached_pm is not None:
+                        item.setData(Qt.ItemDataRole.UserRole + 7, cached_pm)
+                    else:
+                        self.thumb_loader.fetch(thumb_url)
+
+                tip_lines = [title]
+                if tip_sub:
+                    tip_lines.append(tip_sub)
+                tip_lines.append("双击立即播放 · 右上 ☆ 收藏 · 右下 + 加入列表")
+                item.setToolTip("\n".join(tip_lines))
+                self.queue_list.addItem(item)
+
+            self._scroll_to_current_playlist_item()
+            return
 
         source_list = self.favorites if self.active_tab == "favorites" else self.playlist
         search_str = self.search_query.strip()
@@ -2752,11 +3569,14 @@ class MediaPlayerWindow(QWidget):
     def add_to_queue(self):
         text = self.url_input.toPlainText().strip()
         if not text:
+            self.status_label.setText("请先粘贴视频链接")
             return
         urls = [u.strip() for u in text.splitlines() if u.strip()]
         if len(urls) > MAX_INPUT_URLS:
+            self.status_label.setText(f"一次最多添加 {MAX_INPUT_URLS} 条链接")
             return
         if any(len(url) > MAX_URL_LENGTH for url in urls):
+            self.status_label.setText("链接长度超出限制")
             return
         media_cfg = self.state.get("media")
         if not isinstance(media_cfg, dict):
@@ -2764,21 +3584,40 @@ class MediaPlayerWindow(QWidget):
         if not bool(media_cfg.get("allow_online", True)) and any(
             url.startswith(("http://", "https://")) for url in urls
         ):
+            self.status_label.setText("当前设置已禁用在线链接")
             return
         remaining = MAX_QUEUE_ITEMS - len(self.playlist)
         if remaining <= 0:
+            self.status_label.setText(f"播放列表已满（上限 {MAX_QUEUE_ITEMS} 条），请先清理部分条目")
             return
         configured_limit = max(
             1, min(1000, int(media_cfg.get("playlist_limit") or 1000))
         )
         extract_limit = min(configured_limit, remaining)
         self.url_input.clear()
-        self.status_label.setText("Extracting...")
+        self.status_label.setText("正在解析链接...")
         self.set_buttons_enabled(False)
         self._extract_limited = False
+        self._last_extract_added = 0
+        self._last_extract_title = ""
         self.extractor.extract(urls, extract_limit)
 
     def clear_queue(self):
+        if self.active_tab == "search":
+            self.yt_search_worker.cancel()
+            self._yt_searching = False
+            self.search_results.clear()
+            self._last_yt_search_query = ""
+            self._yt_search_status_hint = ""
+            if hasattr(self, "yt_search_btn"):
+                self.yt_search_btn.setEnabled(True)
+                self.yt_search_btn.setText("搜索")
+            self.search_input.clear()
+            if self.playback_source == "search":
+                self.current_index = -1
+                self.stop()
+            self._populate_list_view()
+            return
         self.extractor.cancel()
         self.stream_worker.cancel()
         self.set_buttons_enabled(True)
@@ -2803,13 +3642,27 @@ class MediaPlayerWindow(QWidget):
         if not url or len(url) > MAX_URL_LENGTH:
             return
         self.playlist.append((title, url))
+        self._last_extract_added = getattr(self, "_last_extract_added", 0) + 1
+        self._last_extract_title = title
         self._persist_playlist()
-        self._populate_list_view()
+        if self.active_tab != "playlist":
+            self._set_active_tab("playlist")
+        else:
+            self._populate_list_view()
+        if self.queue_list.count() > 0:
+            self.queue_list.scrollToBottom()
 
     def _on_extract_finished(self):
         self.set_buttons_enabled(True)
+        added = getattr(self, "_last_extract_added", 0)
+        last_title = getattr(self, "_last_extract_title", "")
         if not self._extract_limited:
-            self.status_label.setText("")
+            if added == 1 and last_title:
+                self.status_label.setText(f"✓ 已加入列表: {last_title[:28]}")
+            elif added > 1:
+                self.status_label.setText(f"✓ 已加入 {added} 个视频到播放列表")
+            else:
+                self.status_label.setText("未能从链接解析到可播放内容")
         if self.current_index == -1 and self.playlist:
             self.play_next()
 
@@ -2823,6 +3676,8 @@ class MediaPlayerWindow(QWidget):
         self.status_label.setText(f"Error: {err}")
 
     def _on_queue_double_click(self, item):
+        if item is None or bool(item.data(Qt.ItemDataRole.UserRole + 6)):
+            return
         orig_idx = item.data(Qt.ItemDataRole.UserRole)
         if orig_idx is not None:
             self.playback_source = self.active_tab
@@ -2833,10 +3688,10 @@ class MediaPlayerWindow(QWidget):
 
     def _queue_context_menu(self, pos):
         item = self.queue_list.itemAt(pos)
-        if item is None:
+        if item is None or bool(item.data(Qt.ItemDataRole.UserRole + 6)):
             return
         orig_idx = item.data(Qt.ItemDataRole.UserRole)
-        pool = self.favorites if self.active_tab == "favorites" else self.playlist
+        pool = self._get_pool_for_tab(self.active_tab)
         if orig_idx is None or orig_idx >= len(pool):
             orig_idx = self.queue_list.row(item)
             if orig_idx >= len(pool):
@@ -2858,9 +3713,19 @@ class MediaPlayerWindow(QWidget):
             }
         """)
 
-        play_action = QAction("▶ 播放此项", menu)
+        play_action = QAction("▶ 立即播放", menu)
         play_action.triggered.connect(lambda: (setattr(self, "playback_source", self.active_tab), self.play_index(orig_idx)))
         menu.addAction(play_action)
+
+        if self.active_tab == "search":
+            in_playlist = any(u == url for _, u in self.playlist)
+            if in_playlist:
+                add_action = QAction("✓ 已在播放列表中", menu)
+                add_action.setEnabled(False)
+            else:
+                add_action = QAction("➕ 加入播放列表", menu)
+                add_action.triggered.connect(lambda: self._add_search_item_to_playlist(orig_idx))
+            menu.addAction(add_action)
 
         if is_fav:
             fav_action = QAction("☆ 从我的最爱中移除", menu)
@@ -2875,9 +3740,10 @@ class MediaPlayerWindow(QWidget):
         copy_action.triggered.connect(lambda: QApplication.clipboard().setText(url))
         menu.addAction(copy_action)
 
-        remove_action = QAction("✕ 移除此项", menu)
-        remove_action.triggered.connect(lambda: self._remove_item(orig_idx))
-        menu.addAction(remove_action)
+        if self.active_tab != "search":
+            remove_action = QAction("✕ 移除此项", menu)
+            remove_action.triggered.connect(lambda: self._remove_item(orig_idx))
+            menu.addAction(remove_action)
 
         menu.exec(self.queue_list.mapToGlobal(pos))
 
@@ -3118,7 +3984,12 @@ class MediaPlayerWindow(QWidget):
 
     def closeEvent(self, event):
         self._current_request_id += 1
+        self.extractor.cancel()
         self.stream_worker.cancel()
+        if hasattr(self, "yt_search_worker"):
+            self.yt_search_worker.cancel()
+        if hasattr(self, "thumb_loader"):
+            self.thumb_loader.shutdown()
         if hasattr(self, "yt_webview"):
             try:
                 self.yt_webview.stop()

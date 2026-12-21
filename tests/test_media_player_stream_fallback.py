@@ -50,13 +50,14 @@ class MediaStreamFallbackTests(unittest.TestCase):
         self.assertIn("# Netscape HTTP Cookie File", norm)
         self.assertIn("LOGIN_INFO\tb64token", norm)
 
-    def test_settings_dialog_has_cookies_ui(self) -> None:
+    def test_settings_dialog_streamlined_ui(self) -> None:
         settings_source = (ROOT / "settings_ui.py").read_text(encoding="utf-8")
-        self.assertIn("cookies_toggle", settings_source)
-        self.assertIn("cookies_card", settings_source)
-        self.assertIn("cookies_edit", settings_source)
-        self.assertIn("normalize_cookie_content", settings_source)
-        self.assertIn("_show_cookie_help", settings_source)
+        # Legacy YouTube Cookies block and redundant cleaner scopes were removed from SettingsDialog
+        self.assertNotIn("cookies_toggle", settings_source)
+        self.assertNotIn("cookies_card", settings_source)
+        self.assertNotIn("gdrive_custom_toggle", settings_source)
+        self.assertIn("btn_clear_cache", settings_source)
+        self.assertIn("playlist_limit", settings_source)
 
     def test_media_cache_lru_and_clear(self) -> None:
         import tempfile
@@ -94,10 +95,9 @@ class MediaStreamFallbackTests(unittest.TestCase):
 
     def test_settings_and_cleaner_contain_cache_integration(self) -> None:
         settings_source = (ROOT / "settings_ui.py").read_text(encoding="utf-8")
-        self.assertIn("cache_limit_spin", settings_source)
         self.assertIn("btn_clear_cache", settings_source)
         self.assertIn("_clear_cache_action", settings_source)
-        self.assertIn("prune_media_cache", settings_source)
+        self.assertIn("_refresh_cache_size_ui", settings_source)
 
         cleaner_source = (ROOT / "cleaner.py").read_text(encoding="utf-8")
         self.assertIn("Clock/Alarm 媒体缓存", cleaner_source)

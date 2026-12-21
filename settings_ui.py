@@ -315,15 +315,13 @@ class SettingsDialog(_StyledDialog):
 
         general = QGroupBox("常规")
         general_layout = QVBoxLayout(general)
+        general_layout.setSpacing(6)
         self.autostart = QCheckBox("登录 Windows 后自动启动 Clock/Alarm")
         self.autostart.setChecked(is_autostart_enabled())
+        self.autostart.setToolTip("点击“保存设置”后生效")
         general_layout.addWidget(self.autostart)
-        note = QLabel("默认关闭；只有点击“保存设置”后才会修改开机启动。")
-        note.setWordWrap(True)
-        note.setStyleSheet("color:#94a3b8; font-weight:400;")
-        general_layout.addWidget(note)
 
-        self.right_click_menu = QCheckBox("关联 Windows 右键菜单 (使用此播放器播放视频)")
+        self.right_click_menu = QCheckBox("关联 Windows 右键菜单（使用此播放器播放视频）")
         media_cfg = state.get("media") if isinstance(state.get("media"), dict) else {}
         initial_right_click = bool(
             media_cfg.get("right_click_association", False)
@@ -351,205 +349,70 @@ class SettingsDialog(_StyledDialog):
 
         layout.addWidget(general)
 
-        cleaner_group = QGroupBox("电脑清理默认范围")
-        cleaner_layout = QVBoxLayout(cleaner_group)
-        selected = set(_selected_cleaner_scopes(state))
-        self.cleaner_checks: dict[str, QCheckBox] = {}
-        for scope_id, label, description in CLEAN_SCOPES:
-            suffix = "（不可恢复）" if scope_id == "recycle" else ""
-            check = QCheckBox(f"{label}{suffix} — {description}")
-            check.setChecked(scope_id in selected)
-            self.cleaner_checks[scope_id] = check
-            cleaner_layout.addWidget(check)
-        cleaner_note = QLabel("实际清理时仍会再次显示范围并要求确认。")
-        cleaner_note.setStyleSheet("color:#94a3b8; font-weight:400;")
-        cleaner_layout.addWidget(cleaner_note)
-        layout.addWidget(cleaner_group)
-
-        media_group = QGroupBox("视频播放器")
+        media_group = QGroupBox("播放器与书签")
         media_layout = QVBoxLayout(media_group)
         media_layout.setSpacing(8)
 
-        media_form = QFormLayout()
-        media_form.setContentsMargins(0, 0, 0, 0)
-        self.allow_online = QCheckBox("允许解析在线视频链接 and YouTube")
-        self.allow_online.setChecked(bool(media_cfg.get("allow_online", True)))
-        media_form.addRow(self.allow_online)
+        limit_row = QHBoxLayout()
+        limit_row.setContentsMargins(0, 0, 0, 0)
+        limit_row.setSpacing(8)
+        limit_lbl = QLabel("播放列表上限:")
+        limit_lbl.setStyleSheet("color: #cbd5e1; font-size: 12px;")
         self.playlist_limit = QSpinBox()
         self.playlist_limit.setRange(1, 200)
         self.playlist_limit.setValue(
             max(1, min(200, int(media_cfg.get("playlist_limit") or 100)))
         )
         self.playlist_limit.setSuffix(" 项")
-        media_form.addRow("单次播放列表上限", self.playlist_limit)
-        media_layout.addLayout(media_form)
+        limit_row.addWidget(limit_lbl)
+        limit_row.addWidget(self.playlist_limit)
+        limit_row.addSpacing(12)
 
-        # Collapsible YouTube Cookies Configuration
-        self.cookies_toggle = QCheckBox("配置 YouTube 登录 Cookies (解决 429 人机验证 / 会员视频)")
-        existing_cookies = str(media_cfg.get("cookies_text") or "")
-        if not existing_cookies:
-            try:
-                local_appdata = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
-                c_file = Path(local_appdata) / "ClockAlarm" / "cookies.txt"
-                if c_file.is_file():
-                    existing_cookies = c_file.read_text(encoding="utf-8", errors="replace").strip()
-            except Exception:
-                pass
-        self.cookies_toggle.setChecked(bool(existing_cookies))
-        self.cookies_toggle.setToolTip("开启后，播放器将以您的 Google/YouTube 登录身份请求视频流，彻底消除 429 人机拦截")
-        media_layout.addWidget(self.cookies_toggle)
-
-        self.cookies_card = QWidget()
-        self.cookies_card.setObjectName("cookies_card")
-        self.cookies_card.setStyleSheet(
-            """
-            QWidget#cookies_card {
-                background: #1e293b;
-                border: 1px solid #334155;
-                border-radius: 8px;
-            }
-            """
-        )
-        card_vbox = QVBoxLayout(self.cookies_card)
-        card_vbox.setContentsMargins(10, 8, 10, 8)
-        card_vbox.setSpacing(6)
-
-        card_tip = QLabel("💡 从浏览器导出或抓包复制 YouTube Cookie 粘贴于此。播放器将以您的账号身份解析，消除 429 人机拦截。")
-        card_tip.setWordWrap(True)
-        card_tip.setStyleSheet("color: #94a3b8; font-size: 11px;")
-        card_vbox.addWidget(card_tip)
-
-        self.cookies_edit = QPlainTextEdit()
-        self.cookies_edit.setFixedHeight(100)
-        self.cookies_edit.setPlaceholderText(
-            "在此粘贴 Cookies，支持以下格式：\n"
-            "1. Netscape cookies.txt 格式（推荐，使用浏览器插件导出）\n"
-            "2. F12 抓包复制的 'Cookie: SID=...; __Secure-3PSID=...' 请求头文本\n"
-            "3. EditThisCookie 导出的 JSON 格式"
-        )
-        self.cookies_edit.setStyleSheet(
-            """
-            QPlainTextEdit {
-                background: #0f172a;
-                color: #f1f5f9;
-                border: 1px solid #334155;
-                border-radius: 6px;
-                font-family: Consolas, 'Courier New', monospace;
-                font-size: 11px;
-                padding: 4px 6px;
-            }
-            QPlainTextEdit:focus {
-                border: 1px solid #38bdf8;
-            }
-            """
-        )
-        self.cookies_edit.setPlainText(existing_cookies)
-        card_vbox.addWidget(self.cookies_edit)
-
-        # Status and Action Buttons Row
-        status_btn_row = QHBoxLayout()
-        status_btn_row.setContentsMargins(0, 0, 0, 0)
-        status_btn_row.setSpacing(6)
-
-        self.lbl_cookie_status = QLabel("")
-        status_btn_row.addWidget(self.lbl_cookie_status, 1)
-
-        self.btn_cookie_import = QPushButton("📁 导入文件…")
-        self.btn_cookie_import.setFixedHeight(26)
-        self.btn_cookie_import.setToolTip("从本地选择导出的 cookies.txt 或 json 文件直接导入")
-        self.btn_cookie_import.setStyleSheet(
-            "QPushButton { background: #334155; color: #cbd5e1; border: 1px solid #475569; border-radius: 4px; padding: 0 8px; font-size: 11px; }"
-            "QPushButton:hover { background: #475569; color: #ffffff; border-color: #64748b; }"
-        )
-        self.btn_cookie_import.clicked.connect(self._import_cookie_file)
-        status_btn_row.addWidget(self.btn_cookie_import)
-
-        self.btn_cookie_clear = QPushButton("🗑️ 清空")
-        self.btn_cookie_clear.setFixedHeight(26)
-        self.btn_cookie_clear.setStyleSheet(
-            "QPushButton { background: #334155; color: #cbd5e1; border: 1px solid #475569; border-radius: 4px; padding: 0 8px; font-size: 11px; }"
-            "QPushButton:hover { background: #dc2626; color: #ffffff; border-color: #ef4444; }"
-        )
-        self.btn_cookie_clear.clicked.connect(lambda: self.cookies_edit.setPlainText(""))
-        status_btn_row.addWidget(self.btn_cookie_clear)
-
-        self.btn_cookie_help = QPushButton("❓ 提取教程")
-        self.btn_cookie_help.setFixedHeight(26)
-        self.btn_cookie_help.setStyleSheet(
-            "QPushButton { background: #334155; color: #38bdf8; border: 1px solid #0284c7; border-radius: 4px; padding: 0 8px; font-size: 11px; font-weight: 600; }"
-            "QPushButton:hover { background: #0284c7; color: #ffffff; }"
-        )
-        self.btn_cookie_help.clicked.connect(self._show_cookie_help)
-        status_btn_row.addWidget(self.btn_cookie_help)
-
-        card_vbox.addLayout(status_btn_row)
-
-        self.cookies_card.setVisible(self.cookies_toggle.isChecked())
-        self.cookies_toggle.toggled.connect(self.cookies_card.setVisible)
-        self.cookies_edit.textChanged.connect(self._update_cookie_status_ui)
-        self._update_cookie_status_ui()
-
-        media_layout.addWidget(self.cookies_card)
-
-        # Media Cache Management Section
-        cache_card = QWidget()
-        cache_card.setStyleSheet("""
-            QWidget {
-                background: #1e293b;
-                border: 1px solid #334155;
-                border-radius: 8px;
-            }
-        """)
-        cache_vbox = QVBoxLayout(cache_card)
-        cache_vbox.setContentsMargins(10, 8, 10, 8)
-        cache_vbox.setSpacing(6)
-
-        cache_title = QLabel("💾 离线视频缓存与存储空间控制")
-        cache_title.setStyleSheet("color: #38bdf8; font-weight: bold; font-size: 12px;")
-        cache_vbox.addWidget(cache_title)
-
-        cache_row = QHBoxLayout()
-        cache_row.setContentsMargins(0, 0, 0, 0)
-        cache_row.setSpacing(10)
-
-        lbl_limit = QLabel("缓存容量上限:")
-        lbl_limit.setStyleSheet("color: #cbd5e1; font-size: 11px;")
-        cache_row.addWidget(lbl_limit)
-
-        self.cache_limit_spin = QSpinBox()
-        self.cache_limit_spin.setRange(50, 5000)
-        self.cache_limit_spin.setSingleStep(50)
-        self.cache_limit_spin.setValue(int(media_cfg.get("cache_limit_mb") or 500))
-        self.cache_limit_spin.setSuffix(" MB")
-        self.cache_limit_spin.setToolTip("超出上限时将自动按 LRU（最近最少使用）淘汰最旧的离线视频，确保占用永不超标")
-        cache_row.addWidget(self.cache_limit_spin)
-
-        self.lbl_cache_size = QLabel("当前已占用: 计算中…")
-        self.lbl_cache_size.setStyleSheet("color: #94a3b8; font-size: 11px; margin-left: 10px;")
-        cache_row.addWidget(self.lbl_cache_size)
-        cache_row.addStretch()
+        self.lbl_cache_size = QLabel("本地缓存: 计算中…")
+        self.lbl_cache_size.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        limit_row.addWidget(self.lbl_cache_size)
+        limit_row.addStretch()
 
         self.btn_clear_cache = QPushButton("🗑️ 清空缓存")
         self.btn_clear_cache.setFixedHeight(26)
+        self.btn_clear_cache.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear_cache.setStyleSheet(
             "QPushButton { background: #334155; color: #f87171; border: 1px solid #475569; border-radius: 4px; padding: 0 10px; font-size: 11px; font-weight: bold; }"
             "QPushButton:hover { background: #dc2626; color: #ffffff; border-color: #ef4444; }"
         )
         self.btn_clear_cache.clicked.connect(self._clear_cache_action)
-        cache_row.addWidget(self.btn_clear_cache)
+        limit_row.addWidget(self.btn_clear_cache)
 
-        self.btn_open_cache = QPushButton("📂 打开目录")
+        self.btn_open_cache = QPushButton("📂 目录")
         self.btn_open_cache.setFixedHeight(26)
+        self.btn_open_cache.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_cache.setStyleSheet(
             "QPushButton { background: #334155; color: #cbd5e1; border: 1px solid #475569; border-radius: 4px; padding: 0 8px; font-size: 11px; }"
             "QPushButton:hover { background: #475569; color: #ffffff; border-color: #64748b; }"
         )
         self.btn_open_cache.clicked.connect(self._open_cache_action)
-        cache_row.addWidget(self.btn_open_cache)
-
-        cache_vbox.addLayout(cache_row)
-        media_layout.addWidget(cache_card)
+        limit_row.addWidget(self.btn_open_cache)
+        media_layout.addLayout(limit_row)
         self._refresh_cache_size_ui()
+
+        bookmarks_cfg = state.setdefault("bookmarks", {})
+        bm_row = QHBoxLayout()
+        bm_row.setContentsMargins(0, 0, 0, 0)
+        bm_row.setSpacing(8)
+        self.bookmarks_auto_lock = QCheckBox("关闭灵动书签时自动加密锁定")
+        self.bookmarks_auto_lock.setChecked(bool(bookmarks_cfg.get("auto_lock_on_close", False)))
+        bm_row.addWidget(self.bookmarks_auto_lock)
+        bm_row.addStretch()
+        btn_bm_security = QPushButton("🔑 管理书签密码与备份…")
+        btn_bm_security.setFixedHeight(28)
+        btn_bm_security.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_bm_security.setStyleSheet(
+            "QPushButton { background: #1e293b; color: #38bdf8; border: 1px solid #0284c7; border-radius: 5px; padding: 0 12px; font-size: 12px; }"
+            "QPushButton:hover { background: #0284c7; color: #ffffff; }"
+        )
+        btn_bm_security.clicked.connect(lambda: self._open_bookmarks_security("password"))
+        bm_row.addWidget(btn_bm_security)
+        media_layout.addLayout(bm_row)
 
         layout.addWidget(media_group)
 
@@ -603,10 +466,10 @@ class SettingsDialog(_StyledDialog):
         screenshot_form.addRow("截图保存目录", dir_widget)
         layout.addWidget(screenshot_group)
 
-        # Google Drive Cloud Upload Section (ShareX 1:1 Clean Style)
-        gdrive_group = QGroupBox("☁️ Google Drive 截图云端上传 (ShareX 风格)")
+        # Google Drive Cloud Upload Section
+        gdrive_group = QGroupBox("☁️ Google Drive 截图云端上传")
         gdrive_layout = QVBoxLayout(gdrive_group)
-        gdrive_layout.setSpacing(10)
+        gdrive_layout.setSpacing(8)
         gdrive_cfg = screenshot_cfg.setdefault("gdrive", {})
         self.gdrive_creds = dict(gdrive_cfg.get("credentials") or {})
 
@@ -715,85 +578,11 @@ class SettingsDialog(_StyledDialog):
         test_row.addStretch()
         gdrive_layout.addLayout(test_row)
 
-        # Optional Advanced: custom OAuth credentials (collapsed by default)
-        self.gdrive_custom_toggle = QCheckBox("使用自定义 OAuth 凭据 (高级选项)")
-        self.gdrive_custom_toggle.setChecked(bool(gdrive_cfg.get("use_custom_creds", False)))
-        gdrive_layout.addWidget(self.gdrive_custom_toggle)
-
-        self.gdrive_custom_box = QWidget()
-        custom_vbox = QVBoxLayout(self.gdrive_custom_box)
-        custom_vbox.setContentsMargins(0, 4, 0, 0)
-        custom_vbox.setSpacing(4)
-        custom_form = QFormLayout()
-        custom_form.setContentsMargins(0, 0, 0, 0)
-
-        self.gdrive_client_id = QLineEdit()
-        self.gdrive_client_id.setText(str(gdrive_cfg.get("client_id") or ""))
-        self.gdrive_client_id.setPlaceholderText("留空则默认使用 ShareX 官方内置凭据")
-
-        self.gdrive_client_secret = QLineEdit()
-        self.gdrive_client_secret.setEchoMode(QLineEdit.EchoMode.Password)
-        self.gdrive_client_secret.setText(str(gdrive_cfg.get("client_secret") or ""))
-        self.gdrive_client_secret.setPlaceholderText("留空则默认使用 ShareX 官方内置凭据")
-
-        custom_form.addRow("Client ID", self.gdrive_client_id)
-        custom_form.addRow("Client Secret", self.gdrive_client_secret)
-        custom_vbox.addLayout(custom_form)
-
-        self.gdrive_custom_box.setVisible(self.gdrive_custom_toggle.isChecked())
-        self.gdrive_custom_toggle.toggled.connect(self.gdrive_custom_box.setVisible)
-        gdrive_layout.addWidget(self.gdrive_custom_box)
-
         self._update_gdrive_status_ui()
         self.gdrive_auth_btn.clicked.connect(self._on_gdrive_auth)
         self.gdrive_revoke_btn.clicked.connect(self._on_gdrive_revoke)
 
         layout.addWidget(gdrive_group)
-
-        # Blink Encrypted Bookmarks & Security Section
-        bookmarks_group = QGroupBox("🔐 灵动书签与安全密码 (Blink 加密收藏夹)")
-        bookmarks_layout = QVBoxLayout(bookmarks_group)
-        bookmarks_layout.setSpacing(8)
-        bookmarks_cfg = state.setdefault("bookmarks", {})
-
-        bm_tip = QLabel(
-            "💡 灵动书签采用 <b>AES-256-GCM 硬件级加密</b> 与 <b>16 位安全急救码双密钥机制</b>。<br>"
-            "忘记密码时凭急救码即可无损重置密码，100% 保留全部历史书签；支持随时一键导出本地备份。"
-        )
-        bm_tip.setWordWrap(True)
-        bm_tip.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 400;")
-        bookmarks_layout.addWidget(bm_tip)
-
-        self.bookmarks_auto_lock = QCheckBox("收起或关闭灵动书签面板时，自动加密锁定书签保险库")
-        self.bookmarks_auto_lock.setChecked(bool(bookmarks_cfg.get("auto_lock_on_close", False)))
-        bookmarks_layout.addWidget(self.bookmarks_auto_lock)
-
-        bm_btn_row1 = QHBoxLayout()
-        bm_btn_row1.setSpacing(8)
-        btn_bm_pwd = QPushButton("🔑 修改主密码 / 急救码无损重置")
-        btn_bm_pwd.clicked.connect(lambda: self._open_bookmarks_security("password"))
-        btn_bm_regen = QPushButton("♻️ 重新生成 16 位安全急救码")
-        btn_bm_regen.clicked.connect(lambda: self._open_bookmarks_security("regenerate"))
-        bm_btn_row1.addWidget(btn_bm_pwd)
-        bm_btn_row1.addWidget(btn_bm_regen)
-        bm_btn_row1.addStretch(1)
-        bookmarks_layout.addLayout(bm_btn_row1)
-
-        bm_btn_row2 = QHBoxLayout()
-        bm_btn_row2.setSpacing(8)
-        btn_bm_exp_html = QPushButton("📤 一键导出全部书签 (.html)")
-        btn_bm_exp_html.clicked.connect(self._export_bookmarks_html)
-        btn_bm_exp_enc = QPushButton("🔐 导出加密备份包 (.blinkbak)")
-        btn_bm_exp_enc.clicked.connect(self._export_bookmarks_encrypted)
-        btn_bm_imp = QPushButton("📥 增量导入书签 / 恢复备份...")
-        btn_bm_imp.clicked.connect(lambda: self._open_bookmarks_security("backup"))
-        bm_btn_row2.addWidget(btn_bm_exp_html)
-        bm_btn_row2.addWidget(btn_bm_exp_enc)
-        bm_btn_row2.addWidget(btn_bm_imp)
-        bm_btn_row2.addStretch(1)
-        bookmarks_layout.addLayout(bm_btn_row2)
-
-        layout.addWidget(bookmarks_group)
 
         # Global Hotkey Customization Section
         hotkey_group = QGroupBox("全局快捷键自定义")
@@ -871,46 +660,9 @@ class SettingsDialog(_StyledDialog):
         prefs["autostart"] = desired_autostart
         prefs["autostart_consent"] = True
 
-        scopes = [
-            scope_id
-            for scope_id, check in self.cleaner_checks.items()
-            if check.isChecked()
-        ]
-        cleaner = self.state.setdefault("cleaner", {})
-        cleaner["scopes"] = scopes
-        cleaner["scope_selection_version"] = 1
-
         media = self.state.setdefault("media", {})
-        media["allow_online"] = self.allow_online.isChecked()
+        media.setdefault("allow_online", True)
         media["playlist_limit"] = int(self.playlist_limit.value())
-        if hasattr(self, "cache_limit_spin"):
-            limit_mb = int(self.cache_limit_spin.value())
-            media["cache_limit_mb"] = limit_mb
-            try:
-                from media_player_ui import prune_media_cache
-                prune_media_cache(max_bytes=limit_mb * 1024 * 1024)
-            except Exception:
-                pass
-        cookies_text = self.cookies_edit.toPlainText().strip() if self.cookies_toggle.isChecked() else ""
-        media["cookies_text"] = cookies_text
-
-        # Synchronize cookies to local disk for yt-dlp
-        try:
-            local_appdata = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
-            cookie_file = Path(local_appdata) / "ClockAlarm" / "cookies.txt"
-            if cookies_text:
-                from media_player_ui import normalize_cookie_content
-                normalized = normalize_cookie_content(cookies_text)
-                cookie_file.parent.mkdir(parents=True, exist_ok=True)
-                cookie_file.write_text(normalized, encoding="utf-8")
-            else:
-                if cookie_file.is_file():
-                    try:
-                        cookie_file.unlink()
-                    except Exception:
-                        pass
-        except Exception:
-            pass
 
         # Save Screenshot configuration
         screenshot_cfg = self.state.setdefault("screenshot", {})
@@ -921,15 +673,12 @@ class SettingsDialog(_StyledDialog):
         if save_dir_text:
             screenshot_cfg["save_dir"] = save_dir_text
 
-        # Save Google Drive configuration (ShareX-style)
+        # Save Google Drive configuration
         gdrive_cfg = screenshot_cfg.setdefault("gdrive", {})
         gdrive_cfg["is_public"] = self.gdrive_is_public.isChecked()
         gdrive_cfg["direct_link"] = self.gdrive_direct_link.isChecked()
         gdrive_cfg["use_folder"] = self.gdrive_use_folder.isChecked()
         gdrive_cfg["folder_id"] = self.gdrive_folder_id.text().strip()
-        gdrive_cfg["use_custom_creds"] = self.gdrive_custom_toggle.isChecked()
-        gdrive_cfg["client_id"] = self.gdrive_client_id.text().strip()
-        gdrive_cfg["client_secret"] = self.gdrive_client_secret.text().strip()
         if hasattr(self, "gdrive_creds") and self.gdrive_creds:
             gdrive_cfg["credentials"] = self.gdrive_creds
 
@@ -1018,73 +767,6 @@ class SettingsDialog(_StyledDialog):
         prefs["ignored_update_version"] = version
         self.save_state()
 
-    def _update_cookie_status_ui(self) -> None:
-        text = self.cookies_edit.toPlainText().strip()
-        if not text:
-            self.lbl_cookie_status.setText("状态：未配置")
-            self.lbl_cookie_status.setStyleSheet("color: #94a3b8; font-size: 11px;")
-            return
-
-        from media_player_ui import normalize_cookie_content
-        norm = normalize_cookie_content(text)
-        has_login = any(k in norm for k in ("LOGIN_INFO", "SSID", "SAPISID", "SID", "APISID", "__Secure-3PSID"))
-        valid_lines = [l for l in norm.splitlines() if l.strip() and not l.strip().startswith("#")]
-        if has_login:
-            self.lbl_cookie_status.setText(f"状态：已配置有效登录凭据 ({len(valid_lines)} 条)")
-            self.lbl_cookie_status.setStyleSheet("color: #34d399; font-size: 11px; font-weight: 600;")
-        elif valid_lines:
-            self.lbl_cookie_status.setText(f"状态：已解析 {len(valid_lines)} 条 Cookie")
-            self.lbl_cookie_status.setStyleSheet("color: #38bdf8; font-size: 11px;")
-        else:
-            self.lbl_cookie_status.setText("状态：格式待识别")
-            self.lbl_cookie_status.setStyleSheet("color: #facc15; font-size: 11px;")
-
-    def _import_cookie_file(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "选择导出的 YouTube Cookies 文件",
-            "",
-            "Cookie 文件 (*.txt *.json);;文本文件 (*.txt);;所有文件 (*.*)",
-        )
-        if not path:
-            return
-        try:
-            content = Path(path).read_text(encoding="utf-8", errors="replace")
-            self.cookies_edit.setPlainText(content)
-            self.cookies_toggle.setChecked(True)
-        except Exception as exc:
-            QMessageBox.warning(self, "导入失败", f"无法读取该文件: {exc}")
-
-    def _show_cookie_help(self) -> None:
-        help_text = (
-            "<h3>YouTube Cookies 提取与配置指南</h3>"
-            "<p>当网络节点被 YouTube 拦截出现 <b>429 / Sign in to confirm you're not a bot</b> 提示时，"
-            "配置浏览器的 YouTube 登录 Cookies 可以让播放器以您的真实登录身份请求视频流，<b>彻底消除 429 人机拦截</b>，并可播放会员及受限视频。</p>"
-            "<hr style='border: none; border-top: 1px solid #334155; margin: 10px 0;'>"
-            "<p><b>方法一：使用 Chrome / Edge 扩展一键导出（推荐）</b></p>"
-            "<ol style='margin-left: -15px;'>"
-            "<li>在 Chrome / Edge 应用商店安装 <code>Get cookies.txt LOCALLY</code> 或 <code>Cookie-Editor</code> 扩展。</li>"
-            "<li>在浏览器中登录 <a href='https://www.youtube.com' style='color:#38bdf8;'>youtube.com</a>。</li>"
-            "<li>点击该扩展图标，选择 <b>Export / 导出</b> (Netscape 格式)。</li>"
-            "<li>点击本界面的 <b>[ 📁 导入文件… ]</b> 或直接将文本粘贴到输入框中。</li>"
-            "</ol>"
-            "<p><b>方法二：浏览器开发者工具 F12 抓包复制（免插件）</b></p>"
-            "<ol style='margin-left: -15px;'>"
-            "<li>在浏览器中登录 <a href='https://www.youtube.com' style='color:#38bdf8;'>youtube.com</a>。</li>"
-            "<li>按 <b>F12</b> 打开开发者工具，切换到 <b>Network（网络）</b> 标签页。</li>"
-            "<li>刷新网页，在请求列表中点击任意一个发往 youtube.com 的请求（例如 <code>browse</code> 或 <code>log_event</code>）。</li>"
-            "<li>在右侧 Headers 找到 <code>Cookie:</code>，复制其后的整段文本。</li>"
-            "<li>直接粘贴到本软件的文本框即可（软件会自动解析为标准 Netscape 格式）。</li>"
-            "</ol>"
-            "<p style='color: #94a3b8; font-size: 11px;'>注：Cookies 仅保存在本机用于向 YouTube 获取流媒体直链，绝不上传至任何第三方服务器。</p>"
-        )
-        msg = QMessageBox(self)
-        msg.setWindowTitle("如何获取 YouTube Cookies")
-        msg.setTextFormat(Qt.TextFormat.RichText)
-        msg.setText(help_text)
-        msg.setIcon(QMessageBox.Icon.Information)
-        msg.exec()
-
     def _refresh_cache_size_ui(self) -> None:
         try:
             from media_player_ui import get_media_cache_size
@@ -1097,9 +779,9 @@ class SettingsDialog(_StyledDialog):
                 size_str = f"{sz_bytes / 1024:.1f} KB"
             else:
                 size_str = "0.0 MB"
-            self.lbl_cache_size.setText(f"当前已占用: {size_str}")
+            self.lbl_cache_size.setText(f"本地缓存: {size_str}")
         except Exception:
-            self.lbl_cache_size.setText("当前已占用: 0.0 MB")
+            self.lbl_cache_size.setText("本地缓存: 0.0 MB")
 
     def _clear_cache_action(self) -> None:
         reply = QMessageBox.question(
@@ -1178,17 +860,10 @@ class SettingsDialog(_StyledDialog):
     def _on_gdrive_auth(self) -> None:
         from gdrive_uploader import GoogleDriveAuthManager
 
-        use_custom = self.gdrive_custom_toggle.isChecked()
-        client_id = self.gdrive_client_id.text().strip() if use_custom else ""
-        client_secret = self.gdrive_client_secret.text().strip() if use_custom else ""
-
-        if use_custom and (not client_id or not client_secret):
-            QMessageBox.warning(
-                self,
-                "提示",
-                "您勾选了自定义 OAuth 凭据，请填入 Client ID 与 Client Secret；或者取消勾选以直接使用官方内置免配凭据。",
-            )
-            return
+        gdrive_cfg = self.state.setdefault("screenshot", {}).setdefault("gdrive", {})
+        use_custom = bool(gdrive_cfg.get("use_custom_creds", False))
+        client_id = str(gdrive_cfg.get("client_id") or "").strip() if use_custom else ""
+        client_secret = str(gdrive_cfg.get("client_secret") or "").strip() if use_custom else ""
 
         self._gdrive_auth_mgr = GoogleDriveAuthManager(self)
 

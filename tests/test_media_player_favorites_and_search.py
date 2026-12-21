@@ -7,6 +7,11 @@ from PyQt6.QtWidgets import QApplication
 
 from media_player_ui import (
     MediaPlayerWindow,
+    YtDlpWorker,
+    _format_yt_duration,
+    _is_allowed_thumbnail_url,
+    _is_youtube_playlist_url,
+    _normalize_yt_search_entry,
     matches_search,
     to_simplified,
     to_traditional,
@@ -177,6 +182,147 @@ class TestMediaPlayerFavoritesAndSearch(unittest.TestCase):
         win._rebind_audio_output()
         self.assertIsNotNone(win.audio_output)
         win.close()
+
+    def test_youtube_search_entry_normalization(self):
+        self.assertEqual(_format_yt_duration(0), "")
+        self.assertEqual(_format_yt_duration(None), "")
+        self.assertEqual(_format_yt_duration(272), "04:32")
+        self.assertEqual(_format_yt_duration(3725), "1:02:05")
+
+        good = _normalize_yt_search_entry({
+            "id": "dQw4w9WgXcQ",
+            "title": "Demo Video",
+            "channel": "Demo Channel",
+            "duration": 213,
+        })
+        self.assertEqual(good, {
+            "title": "Demo Video",
+            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "channel": "Demo Channel",
+            "duration": "03:33",
+            "thumb_url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg",
+        })
+        self.assertTrue(_is_allowed_thumbnail_url("https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg"))
+        self.assertFalse(_is_allowed_thumbnail_url("http://127.0.0.1/evil.jpg"))
+        self.assertFalse(_is_allowed_thumbnail_url("https://evil.example.com/a.jpg"))
+
+        live = _normalize_yt_search_entry({
+            "id": "abcdefghijk",
+            "title": "Live Stream",
+            "uploader": "News",
+            "live_status": "is_live",
+        })
+        self.assertEqual(live["duration"], "直播")
+        self.assertEqual(live["channel"], "News")
+
+        self.assertIsNone(_normalize_yt_search_entry({"id": "abcdefghijk", "title": "[Deleted video]"}))
+        self.assertIsNone(_normalize_yt_search_entry({"id": "bad", "title": "No URL", "url": "javascript:alert(1)"}))
+
+    def test_youtube_search_tab_workflow(self):
+        saved_calls = []
+        state = {
+            "media": {
+                "playlist": [{"title": "Existing", "url": "https://example.com/e1"}],
+                "favorites": [],
+            }
+        }
+        win = MediaPlayerWindow(state=state, save_state=lambda: saved_calls.append(True))
+
+        # Switch to search tab
+        win._set_active_tab("search")
+        self.assertEqual(win.active_tab, "search")
+        self.assertTrue(win.tab_search_btn.isChecked())
+        self.assertFalse(win.yt_search_btn.isHidden())
+
+        # Trigger search with mocked worker
+        win.yt_search_worker.search = MagicMock(return_value=7)
+        win.search_input.setText("钢琴曲")
+        win._run_youtube_search()
+        win.yt_search_worker.search.assert_called_once_with("钢琴曲", max_results=20)
+        self.assertTrue(win._yt_searching)
+
+        # Stale request result is ignored
+        win._on_yt_search_results(6, "old", [{"title": "Old", "url": "https://www.youtube.com/watch?v=11111111111"}])
+        self.assertEqual(win.search_results, [])
+
+        # Current request result populates list
+        sample_results = [
+            {
+                "title": "Relaxing Piano",
+                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "channel": "Piano Hub",
+                "duration": "10:05",
+            },
+            {
+                "title": "Morning Study",
+                "url": "https://www.youtube.com/watch?v=abcdefghijk",
+                "channel": "Study Music",
+                "duration": "05:20",
+            },
+        ]
+        win._on_yt_search_results(7, "钢琴曲", sample_results)
+        self.assertFalse(win._yt_searching)
+        self.assertEqual(len(win.search_results), 2)
+        self.assertEqual(win.queue_list.count(), 2)
+        self.assertEqual(win.queue_list.item(0).data(Qt.ItemDataRole.UserRole + 3), "Piano Hub")
+        self.assertEqual(win.queue_list.item(0).data(Qt.ItemDataRole.UserRole + 8), "10:05")
+        self.assertTrue(win.queue_list.item(0).data(Qt.ItemDataRole.UserRole + 4))
+
+        # One-click add to playlist (and deduplication)
+        self.assertTrue(win._add_search_item_to_playlist(0))
+        self.assertFalse(win._add_search_item_to_playlist(0))
+        self.assertEqual(len(win.playlist), 2)
+        self.assertEqual(win.playlist[1], ("Relaxing Piano", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        self.assertTrue(win.queue_list.item(0).data(Qt.ItemDataRole.UserRole + 5))
+
+        # Star favorite directly from search tab
+        win._on_star_clicked(1)
+        self.assertTrue(win.is_favorite("https://www.youtube.com/watch?v=abcdefghijk"))
+
+        # Double-click plays from search pool
+        win.play_index = MagicMock()
+        win._on_queue_double_click(win.queue_list.item(1))
+        self.assertEqual(win.playback_source, "search")
+        win.play_index.assert_called_once_with(1)
+
+        # Clear on search tab clears search results only, preserving playlist & favorites
+        win.clear_queue()
+        self.assertEqual(win.search_results, [])
+        self.assertEqual(len(win.playlist), 2)
+        self.assertEqual(len(win.favorites), 1)
+
+        # Respect allow_online = False
+        state["media"]["allow_online"] = False
+        win.yt_search_worker.search.reset_mock()
+        win._run_youtube_search("blocked query")
+        win.yt_search_worker.search.assert_not_called()
+
+        win.close()
+
+    def test_youtube_playlist_url_detection_and_oembed_fast_path(self):
+        self.assertFalse(_is_youtube_playlist_url("https://youtu.be/qKjEoyMBWLM?si=0SZKzo2K3-39FFMG"))
+        self.assertFalse(_is_youtube_playlist_url("https://www.youtube.com/watch?v=qKjEoyMBWLM"))
+        self.assertTrue(_is_youtube_playlist_url("https://www.youtube.com/playlist?list=PL123456"))
+        self.assertTrue(_is_youtube_playlist_url("https://www.youtube.com/watch?v=qKjEoyMBWLM&list=PL123456"))
+
+        import time
+        from unittest.mock import patch
+
+        worker = YtDlpWorker()
+        events = []
+        worker.item_extracted.connect(lambda t, u: events.append(("item", t, u)))
+        worker.finished.connect(lambda: events.append(("finished",)))
+        worker.error.connect(lambda e: events.append(("error", e)))
+
+        with patch("media_player_ui._fetch_youtube_oembed_title", return_value="官方标题测试"):
+            worker.extract(["https://youtu.be/qKjEoyMBWLM?si=0SZKzo2K3-39FFMG"], 20)
+            deadline = time.time() + 5.0
+            while not any(e[0] in ("finished", "error") for e in events) and time.time() < deadline:
+                self.app.processEvents()
+                time.sleep(0.02)
+
+        self.assertIn(("item", "官方标题测试", "https://www.youtube.com/watch?v=qKjEoyMBWLM"), events)
+        self.assertIn(("finished",), events)
 
 
 if __name__ == "__main__":
