@@ -522,6 +522,7 @@ class FloatingRecorderBoard(QWidget):
         self._load_settings()
         self._refresh_targets()
         self._refresh_audio()
+        screen_recorder.ScreenRecorder.prewarm_encoder_async()
 
     def _cfg(self) -> dict:
         return self.state.setdefault("recorder", {})
@@ -976,6 +977,7 @@ class FloatingRecorderBoard(QWidget):
         self._refresh_targets()
         if not (self.recorder and self.recorder.is_recording) and not self._busy_stop:
             self._refresh_audio()
+        screen_recorder.ScreenRecorder.prewarm_encoder_async()
 
     def _refresh_audio(self) -> None:
         prev_mic = self.cmb_mic.currentData() if self.cmb_mic.count() > 0 else "__INIT__"

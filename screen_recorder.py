@@ -1024,17 +1024,39 @@ class ScreenRecorder:
     _CACHED_ENCODER: tuple[str, list[str]] | None = None
 
     @classmethod
+    def prewarm_encoder_async(cls) -> None:
+        """Probe hardware H.264 encoder in background so recording starts with 0ms delay."""
+        if cls._CACHED_ENCODER is not None or os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            return
+
+        def _worker() -> None:
+            try:
+                cls._select_video_encoder(_ffmpeg_bin())
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="EncoderProbe").start()
+
+    @classmethod
     def _select_video_encoder(cls, ffmpeg: str) -> tuple[str, list[str]]:
-        """Auto-probe low-CPU hardware H.264 encoders (NVENC/QSV/AMF/MF), fallback to libx264 ultrafast."""
+        """Auto-probe low-CPU hardware H.264 encoders (NVENC/QSV/AMF), fallback to libx264 ultrafast."""
         if cls._CACHED_ENCODER is not None:
             return cls._CACHED_ENCODER
 
         cpu_threads = str(max(2, min(4, (os.cpu_count() or 4) // 2)))
+        libx264_entry = (
+            "libx264",
+            ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "23", "-threads", cpu_threads, "-pix_fmt", "yuv420p"],
+        )
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            cls._CACHED_ENCODER = libx264_entry
+            return cls._CACHED_ENCODER
+
         candidates: list[tuple[str, list[str]]] = [
             ("h264_nvenc", ["-c:v", "h264_nvenc", "-preset", "p1", "-rc", "vbr", "-cq", "24", "-b:v", "0", "-pix_fmt", "yuv420p"]),
             ("h264_qsv", ["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "24", "-pix_fmt", "yuv420p"]),
             ("h264_amf", ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "23", "-qp_p", "23", "-pix_fmt", "yuv420p"]),
-            ("libx264", ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "23", "-threads", cpu_threads, "-pix_fmt", "yuv420p"]),
+            libx264_entry,
         ]
         for name, enc_args in candidates:
             if name == "libx264":
