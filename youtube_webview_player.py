@@ -339,6 +339,7 @@ _PLAYER_HTML_TEMPLATE = """<!DOCTYPE html>
         autoplay: 1,
         controls: 1,
         enablejsapi: 1,
+        hl: 'zh-CN',
         rel: 0,
         modestbranding: 1,
         playsinline: 1,
@@ -580,6 +581,8 @@ class YouTubeWebViewWidget(QWidget):
         self._env_ptr: int = 0
         self._ctrl_ptr: int = 0
         self._wv_ptr: int = 0
+        self._bound_hwnd: int = 0
+        self._gen: int = 0
         self._com_refs: list[Any] = []
         self._server: _LoopbackPlayerServer | None = None
         self._initializing = False
@@ -588,6 +591,7 @@ class YouTubeWebViewWidget(QWidget):
         self._disposed = False
 
         self._pending_video: tuple[str, float] | None = None
+        self._last_video_id: str = ""
         self._volume: int = 100
         self._muted: bool = False
         self._duration_sec: float = 0.0
@@ -608,27 +612,96 @@ class YouTubeWebViewWidget(QWidget):
     def position_ms(self) -> int:
         return int(self._current_sec * 1000)
 
+    def _current_hwnd(self) -> int:
+        try:
+            return int(self.winId())
+        except Exception:
+            return 0
+
+    def _is_controller_hwnd_valid(self) -> bool:
+        if not self._ctrl_ptr or not self._wv_ptr or not self._bound_hwnd:
+            return False
+        cur_hwnd = self._current_hwnd()
+        if not cur_hwnd or cur_hwnd != self._bound_hwnd:
+            return False
+        if sys.platform == "win32":
+            try:
+                if not ctypes.windll.user32.IsWindow(wintypes.HWND(self._bound_hwnd)):
+                    return False
+            except Exception:
+                pass
+        return True
+
+    def detach_controller(self) -> None:
+        """Release the HWND-bound controller while keeping environment/server reusable on reopen."""
+        self._gen += 1
+        self._initializing = False
+        self._initialized = False
+        self._page_ready = False
+        self._pending_video = None
+        self._yt_state = -1
+        self._current_sec = 0.0
+        self._duration_sec = 0.0
+        self._bound_hwnd = 0
+        if self._ctrl_ptr:
+            try:
+                # ICoreWebView2Controller::Close = vtable index 24
+                fn_close = _com_vtable_fn(self._ctrl_ptr, 24, HRESULT)
+                fn_close(ctypes.c_void_p(self._ctrl_ptr))
+            except Exception:
+                pass
+        for ptr_attr in ("_wv_ptr", "_ctrl_ptr"):
+            ptr = getattr(self, ptr_attr, 0)
+            if ptr:
+                try:
+                    _com_release(ptr)
+                except Exception:
+                    pass
+                setattr(self, ptr_attr, 0)
+
+    def reattach_if_hwnd_changed(self) -> None:
+        """Detect Qt HWND recreation (close/reopen, topmost toggle) and rebind cleanly."""
+        if self._disposed:
+            return
+        if (self._initialized or self._ctrl_ptr) and not self._is_controller_hwnd_valid():
+            resume_vid = self._last_video_id
+            resume_sec = self._current_sec
+            was_active = self._yt_state in (1, 2, 3) and bool(resume_vid)
+            self.detach_controller()
+            if was_active:
+                self.load_video(resume_vid, start_seconds=resume_sec)
+
     def ensure_initialized(self) -> bool:
         """Start asynchronous WebView2 initialization if not already started."""
         if self._disposed:
             return False
+        if self._initialized and not self._is_controller_hwnd_valid():
+            self.detach_controller()
         if self._initialized or self._initializing:
             return True
         if sys.platform != "win32":
             self.init_failed.emit("WebView2 仅支持 Windows")
             return False
+        # Fast path: reuse existing WebView2 environment and loopback server across close/reopen
+        if self._env_ptr and self._server is not None:
+            self._initializing = True
+            gen = self._gen
+            QTimer.singleShot(0, lambda g=gen: self._create_controller(g))
+            return True
         dll_path = find_embedded_webview_dll()
         if not dll_path:
             self.init_failed.emit("未检测到系统 Microsoft Edge WebView2 运行时")
             return False
 
         self._initializing = True
+        gen = self._gen
         try:
             try:
                 ctypes.windll.ole32.OleInitialize(None)
             except Exception:
                 pass
-            self._server = _LoopbackPlayerServer(self._emit_bridge_event)
+            if self._server is None:
+                self._server = _LoopbackPlayerServer(self._emit_bridge_event)
             self._dll = ctypes.WinDLL(dll_path)
             create_fn = self._dll.CreateWebViewEnvironmentWithOptionsInternal
             create_fn.argtypes = [
@@ -644,7 +717,9 @@ class YouTubeWebViewWidget(QWidget):
             user_data = str(Path(base) / "ClockAlarm" / "WebView2Data")
             os.makedirs(user_data, exist_ok=True)
 
-            env_handler = _ComCompletedHandler(ctypes.c_void_p, self._on_env_completed)
+            env_handler = _ComCompletedHandler(
+                ctypes.c_void_p, lambda hr, ptr, g=gen: self._on_env_completed(hr, ptr, g)
+            )
             self._com_refs.append(env_handler)
 
             hr = int(create_fn(True, 0, user_data, None, env_handler.ptr))
@@ -665,49 +740,75 @@ class YouTubeWebViewWidget(QWidget):
             except Exception:
                 pass
 
-    def _on_env_completed(self, hr: int, env_ptr) -> None:
+    def _on_env_completed(self, hr: int, env_ptr, gen: int | None = None) -> None:
         if self._disposed:
             return
         ptr_val = int(env_ptr) if env_ptr else 0
         if hr < 0 or not ptr_val:
-            self._initializing = False
-            QTimer.singleShot(0, lambda: self.init_failed.emit(f"WebView2 创建环境失败 (0x{hr & 0xFFFFFFFF:08X})"))
+            if gen is None or gen == self._gen:
+                self._initializing = False
+                QTimer.singleShot(0, lambda: self.init_failed.emit(f"WebView2 创建环境失败 (0x{hr & 0xFFFFFFFF:08X})"))
             return
         _com_addref(ptr_val)
         self._env_ptr = ptr_val
-        QTimer.singleShot(0, self._create_controller)
+        if gen is not None and gen != self._gen:
+            return
+        QTimer.singleShot(0, lambda g=self._gen: self._create_controller(g))
 
-    def _create_controller(self) -> None:
+    def _create_controller(self, gen: int | None = None) -> None:
         if self._disposed or not self._env_ptr:
             return
+        if gen is not None and gen != self._gen:
+            return
+        cur_gen = self._gen
         try:
-            hwnd = int(self.winId())
-            ctrl_handler = _ComCompletedHandler(ctypes.c_void_p, self._on_controller_completed)
+            hwnd = self._current_hwnd()
+            if not hwnd:
+                self._initializing = False
+                self.init_failed.emit("WebView2 宿主窗口尚未就绪")
+                return
+            self._bound_hwnd = hwnd
+            ctrl_handler = _ComCompletedHandler(
+                ctypes.c_void_p, lambda hr, ptr, g=cur_gen: self._on_controller_completed(hr, ptr, g)
+            )
             self._com_refs.append(ctrl_handler)
             # ICoreWebView2Environment::CreateCoreWebView2Controller = vtable index 3
             fn = _com_vtable_fn(self._env_ptr, 3, HRESULT, wintypes.HWND, ctypes.c_void_p)
             hr = int(fn(ctypes.c_void_p(self._env_ptr), wintypes.HWND(hwnd), ctrl_handler.ptr))
             if hr < 0:
                 self._initializing = False
+                self._bound_hwnd = 0
                 self.init_failed.emit(f"WebView2 控制器创建失败 (0x{hr & 0xFFFFFFFF:08X})")
         except Exception as exc:
             self._initializing = False
+            self._bound_hwnd = 0
             self.init_failed.emit(f"WebView2 控制器异常: {exc}")
 
-    def _on_controller_completed(self, hr: int, ctrl_ptr) -> None:
+    def _on_controller_completed(self, hr: int, ctrl_ptr, gen: int | None = None) -> None:
         if self._disposed:
             return
         ptr_val = int(ctrl_ptr) if ctrl_ptr else 0
+        if gen is not None and gen != self._gen:
+            if ptr_val:
+                try:
+                    fn_close = _com_vtable_fn(ptr_val, 24, HRESULT)
+                    fn_close(ctypes.c_void_p(ptr_val))
+                except Exception:
+                    pass
+            return
         if hr < 0 or not ptr_val:
             self._initializing = False
+            self._bound_hwnd = 0
             QTimer.singleShot(0, lambda: self.init_failed.emit(f"WebView2 控制器回调失败 (0x{hr & 0xFFFFFFFF:08X})"))
             return
         _com_addref(ptr_val)
         self._ctrl_ptr = ptr_val
-        QTimer.singleShot(0, self._finish_setup)
+        QTimer.singleShot(0, lambda g=self._gen: self._finish_setup(g))
 
-    def _finish_setup(self) -> None:
+    def _finish_setup(self, gen: int | None = None) -> None:
         if self._disposed or not self._ctrl_ptr:
+            return
+        if gen is not None and gen != self._gen:
             return
         try:
             # ICoreWebView2Controller::get_CoreWebView2 = vtable index 25
@@ -767,7 +868,7 @@ class YouTubeWebViewWidget(QWidget):
             pass
 
     def execute_script(self, js: str) -> None:
-        if not self._wv_ptr or self._disposed:
+        if not self._wv_ptr or self._disposed or not self._is_controller_hwnd_valid():
             return
         try:
             # ICoreWebView2::ExecuteScript = vtable index 29
@@ -824,6 +925,11 @@ class YouTubeWebViewWidget(QWidget):
         if not video_id or not _YT_ID_RE.match(video_id):
             self.error_occurred.emit(2, "无效的 YouTube 视频 ID")
             return
+        if self._disposed:
+            self._disposed = False
+        if (self._initialized or self._ctrl_ptr) and not self._is_controller_hwnd_valid():
+            self.detach_controller()
+        self._last_video_id = video_id
         self._current_sec = float(start_seconds or 0.0)
         self._duration_sec = 0.0
         self._yt_state = 3  # BUFFERING
@@ -834,6 +940,8 @@ class YouTubeWebViewWidget(QWidget):
         if not self._page_ready:
             self._pending_video = (video_id, float(start_seconds or 0.0))
             return
+        self._set_controller_visible(True)
+        self._sync_bounds()
         self.execute_script(f"window.ytLoad({json.dumps(video_id)}, {float(start_seconds or 0.0):.2f});")
 
     def play(self) -> None:
@@ -878,6 +986,9 @@ class YouTubeWebViewWidget(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        if (self._initialized or self._ctrl_ptr) and not self._is_controller_hwnd_valid():
+            QTimer.singleShot(0, self.reattach_if_hwnd_changed)
+            return
         self._set_controller_visible(True)
         QTimer.singleShot(0, self._sync_bounds)
 
@@ -919,5 +1030,5 @@ class YouTubeWebViewWidget(QWidget):
         self._com_refs.clear()
 
     def closeEvent(self, event) -> None:
-        self.cleanup()
+        self.detach_controller()
         super().closeEvent(event)

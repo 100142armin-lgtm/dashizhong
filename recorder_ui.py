@@ -1505,7 +1505,7 @@ class FloatingRecorderBoard(QWidget):
             self.showMinimized()
             return
         if hasattr(self, "audio_panel"):
-            self.audio_panel.shutdown()
+            self.audio_panel.stop_preview()
         if self.overlay:
             self.overlay.hide()
             self.overlay.deleteLater()

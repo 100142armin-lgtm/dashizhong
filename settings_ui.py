@@ -747,7 +747,20 @@ class SettingsDialog(_StyledDialog):
             if info.has_update:
                 self.lbl_update_status.setText(f"发现新版本 v{info.latest_version}，建议升级")
                 self.lbl_update_status.setStyleSheet("color: #38bdf8; font-size: 12px; font-weight: bold;")
-                dlg = UpdateDialog(info, on_ignore=self._on_ignore_version, parent=self)
+                from PyQt6.QtWidgets import QApplication
+
+                def _exit_before_install():
+                    self.accept()
+                    app = QApplication.instance()
+                    if app is not None:
+                        app.quit()
+
+                dlg = UpdateDialog(
+                    info,
+                    on_ignore=self._on_ignore_version,
+                    on_before_install=_exit_before_install,
+                    parent=self,
+                )
                 dlg.exec()
             else:
                 self.lbl_update_status.setText(f"当前已是最新版本 (v{info.current_version})")

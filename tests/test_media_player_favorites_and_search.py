@@ -324,6 +324,88 @@ class TestMediaPlayerFavoritesAndSearch(unittest.TestCase):
         self.assertIn(("item", "官方标题测试", "https://www.youtube.com/watch?v=qKjEoyMBWLM"), events)
         self.assertIn(("finished",), events)
 
+    def test_close_and_reopen_recovers_thumbnail_loader_and_webview_hwnd(self):
+        from unittest.mock import patch
+
+        state = {"media": {"playlist": [], "favorites": []}}
+        win = MediaPlayerWindow(state=state)
+        win.show()
+        self.app.processEvents()
+
+        with patch("youtube_webview_player._com_release"):
+            # Simulate active playback + stale HWND before closing
+            win.is_playing_state = True
+            win._active_engine = "webview"
+            win.playlist = [("Demo", "https://www.youtube.com/watch?v=JYmjrWvwS9o")]
+            win.current_index = 0
+            win.time_label.setText("08:32 / 08:54")
+            win.yt_webview._initialized = True
+            win.yt_webview._page_ready = True
+            win.yt_webview._ctrl_ptr = 0
+            win.yt_webview._wv_ptr = 12345
+            win.yt_webview._bound_hwnd = 999999999
+            self.assertFalse(win.yt_webview._is_controller_hwnd_valid())
+
+            # Close should detach controller cleanly, reset playback UI, and pause thumbnail loader
+            win.close()
+            self.app.processEvents()
+            self.assertTrue(win.thumb_loader._closed)
+            self.assertFalse(win.is_playing_state)
+            self.assertEqual(win.time_label.text(), "00:00 / 00:00")
+            self.assertFalse(win.yt_webview._initialized)
+            self.assertFalse(win.yt_webview._page_ready)
+            self.assertEqual(win.yt_webview._bound_hwnd, 0)
+
+            # Reopen must revive ThumbnailLoader so search thumbnails load again
+            win.show()
+            self.app.processEvents()
+            self.assertFalse(win.thumb_loader._closed)
+
+            # Pressing Play after reopen while WebView2 is detached must reload current_index
+            win.play_index = MagicMock()
+            win.play()
+            win.play_index.assert_called_once_with(0)
+
+            # Calling load_video with stale HWND must detach and re-queue video cleanly
+            win.yt_webview._initialized = True
+            win.yt_webview._page_ready = True
+            win.yt_webview._wv_ptr = 12345
+            win.yt_webview._bound_hwnd = 999999999
+            win.yt_webview.ensure_initialized = MagicMock(return_value=True)
+            win.yt_webview.load_video("JYmjrWvwS9o", 0.0)
+            self.assertEqual(win.yt_webview._pending_video, ("JYmjrWvwS9o", 0.0))
+            win.yt_webview.ensure_initialized.assert_called_once()
+
+            win.close()
+
+    def test_recorder_audio_panel_timer_survives_close_and_reopen(self):
+        from PyQt6.QtWidgets import QComboBox, QPushButton, QWidget
+        from audio_monitor_ui import AudioMonitorPanel
+
+        board = QWidget()
+        board._closing = False
+        board._busy_stop = False
+        board.recorder = None
+        board.cmb_mic = QComboBox(board)
+        board.cmb_sys = QComboBox(board)
+        board.btn_rec = QPushButton(board)
+
+        panel = AudioMonitorPanel(board, sd=None)
+        board.show()
+        self.app.processEvents()
+        self.assertTrue(panel.timer.isActive())
+
+        # Even if shutdown() stops the timer, reopening the parent board must revive it
+        panel.shutdown()
+        self.assertFalse(panel.timer.isActive())
+        board.hide()
+        board.show()
+        self.app.processEvents()
+        self.assertTrue(panel.timer.isActive())
+
+        panel.shutdown()
+        board.close()
+
 
 if __name__ == "__main__":
     unittest.main()

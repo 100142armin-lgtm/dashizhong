@@ -388,6 +388,11 @@ class AudioMonitorPanel(QWidget):
             error = self.preview.errors.get(source, '') if self.preview else ''
             widget.setToolTip(combo.currentText() + ('\n' + error if error else ''))
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not getattr(self.board, '_closing', False) and not self.timer.isActive():
+            self.timer.start(70)
+
     def hideEvent(self, event):
         self.stop_preview()
         super().hideEvent(event)

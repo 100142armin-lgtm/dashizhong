@@ -385,6 +385,8 @@ class ClockAlarmApp(QObject):
             if video_path.startswith("http"):
                 title = "在线视频"
             
+            self.media_player_board._set_active_tab("playlist")
+            self.media_player_board.playback_source = "playlist"
             exists = False
             for idx, (t, u) in enumerate(self.media_player_board.playlist):
                 if u == video_path:
@@ -393,8 +395,8 @@ class ClockAlarmApp(QObject):
                     break
             if not exists:
                 self.media_player_board.playlist.append((title, video_path))
-                self.media_player_board.queue_list.addItem(title)
                 self.media_player_board._persist_playlist()
+                self.media_player_board._populate_list_view()
                 self.media_player_board.play_index(len(self.media_player_board.playlist) - 1)
 
     def _on_new_youtube_videos(self, videos: list[dict]) -> None:
@@ -735,6 +737,14 @@ class ClockAlarmApp(QObject):
             return
         self._shutdown_started = True
         self._shutdown_recorder()
+        if self.media_player_board is not None:
+            try:
+                if hasattr(self.media_player_board, "thumb_loader"):
+                    self.media_player_board.thumb_loader.shutdown()
+                if hasattr(self.media_player_board, "yt_webview"):
+                    self.media_player_board.yt_webview.cleanup()
+            except Exception:
+                pass
         try:
             self.hotkeys.close()
         except Exception:

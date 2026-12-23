@@ -257,15 +257,27 @@ class ThumbnailLoader(QObject):
 
     def __init__(self, parent=None, max_workers: int = 4):
         super().__init__(parent)
-        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="yt-thumb")
+        self._max_workers = max(1, int(max_workers))
+        self._executor = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="yt-thumb")
         self._lock = threading.Lock()
         self._inflight: set[str] = set()
         self._closed = False
 
+    def reopen(self) -> None:
+        """Ensure worker pool is active after the player window is closed and reopened."""
+        with self._lock:
+            if not self._closed and self._executor is not None:
+                return
+            self._executor = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="yt-thumb")
+            self._inflight.clear()
+            self._closed = False
+
     def fetch(self, url: str) -> None:
-        if self._closed or not _is_allowed_thumbnail_url(url):
+        if not _is_allowed_thumbnail_url(url):
             return
         with self._lock:
+            if self._closed:
+                return
             if url in self._inflight:
                 return
             self._inflight.add(url)
@@ -831,7 +843,10 @@ def _fetch_youtube_oembed_title(video_id: str, proxy: str | None = None, timeout
         opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(
             oembed_url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.5",
+            },
         )
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read(128 * 1024)
@@ -887,6 +902,8 @@ class YtDlpWorker(QObject):
                     'playlistend': max_items,
                     'socket_timeout': 15,
                     'ignoreerrors': True,
+                    'extractor_args': {'youtube': {'lang': ['zh-CN']}},
+                    'http_headers': {'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.5'},
                 }
                 if proxy:
                     ydl_opts['proxy'] = proxy
@@ -1114,6 +1131,8 @@ class YouTubeSearchWorker(QObject):
                     "noplaylist": True,
                     "ignoreerrors": True,
                     "socket_timeout": 12,
+                    "extractor_args": {"youtube": {"lang": ["zh-CN"]}},
+                    "http_headers": {"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.5"},
                 }
                 try:
                     import yt_feed_monitor
@@ -2948,6 +2967,8 @@ class MediaPlayerWindow(QWidget):
         else:
             self.queue_widget.show()
             self.showNormal()
+        if hasattr(self, "yt_webview") and self._active_engine == "webview":
+            QTimer.singleShot(60, self.yt_webview._sync_bounds)
 
     def set_always_on_top(self, enabled: bool):
         enabled = bool(enabled)
@@ -2968,7 +2989,8 @@ class MediaPlayerWindow(QWidget):
                 self.restoreGeometry(normal_geometry)
 
         if hasattr(self, "yt_webview") and self._active_engine == "webview":
-            QTimer.singleShot(50, self.yt_webview._sync_bounds)
+            QTimer.singleShot(50, self.yt_webview.reattach_if_hwnd_changed)
+            QTimer.singleShot(80, self.yt_webview._sync_bounds)
 
         self.always_on_top_btn.setToolTip("取消置顶" if enabled else "置顶窗口")
 
@@ -3071,6 +3093,13 @@ class MediaPlayerWindow(QWidget):
 
     def play(self):
         if self._active_engine == "webview" and hasattr(self, "yt_webview"):
+            if not self.yt_webview.is_ready:
+                pool = self._get_active_playback_list() if hasattr(self, "_get_active_playback_list") else getattr(self, "playlist", [])
+                if 0 <= self.current_index < len(pool):
+                    self.play_index(self.current_index)
+                elif pool:
+                    self.play_index(0)
+                return
             self.yt_webview.play()
             self.is_playing_state = True
             self.play_btn.setIcon(self._pause_icon)
@@ -3815,6 +3844,14 @@ class MediaPlayerWindow(QWidget):
         self._pending_seek_pos = max(0, int(start_ms))
 
         title, url = pool[index]
+        # Reset progress UI immediately so previous track's timestamp does not linger
+        if hasattr(self, "slider"):
+            self.slider.blockSignals(True)
+            self.slider.setValue(0)
+            self.slider.blockSignals(False)
+        if hasattr(self, "time_label"):
+            self.time_label.setText("00:00 / 00:00")
+
         yt_id = extract_youtube_video_id(url) if url.startswith("http") else None
         if yt_id and self._yt_engine_pref == "api" and self._webview_available:
             self._online_source_url = url
@@ -3993,6 +4030,9 @@ class MediaPlayerWindow(QWidget):
         if hasattr(self, "yt_webview"):
             try:
                 self.yt_webview.stop()
+                # Detach HWND-bound WebView2 controller cleanly because Qt destroys native
+                # child HWNDs when closing a window and recreates them on subsequent show().
+                self.yt_webview.detach_controller()
             except Exception:
                 pass
         if self._vlc_ready and self.player:
@@ -4001,6 +4041,17 @@ class MediaPlayerWindow(QWidget):
                 self.player.setSource(QUrl())
             except Exception:
                 pass
+        self.is_playing_state = False
+        if hasattr(self, "play_btn") and hasattr(self, "_play_icon"):
+            self.play_btn.setIcon(self._play_icon)
+        if hasattr(self, "slider"):
+            self.slider.blockSignals(True)
+            self.slider.setValue(0)
+            self.slider.blockSignals(False)
+        if hasattr(self, "time_label"):
+            self.time_label.setText("00:00 / 00:00")
+        if hasattr(self, "status_label"):
+            self.status_label.setText("")
         self._persist_playlist(immediate=True)
         if self._media_cache_dir:
             self.stream_worker.retire_cache(self._media_cache_dir)
@@ -4010,4 +4061,8 @@ class MediaPlayerWindow(QWidget):
     def showEvent(self, event):
         if not self._media_cache_dir:
             self._media_cache_dir = tempfile.mkdtemp(prefix="ClockAlarm-media-")
+        if hasattr(self, "thumb_loader"):
+            self.thumb_loader.reopen()
         super().showEvent(event)
+        if self.active_tab == "search" and self.search_results:
+            self._populate_list_view()
